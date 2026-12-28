@@ -4,8 +4,8 @@ use std::fs;
 use std::path::PathBuf;
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct ProxyConfig {
-    pub protocol: String,
     pub port: u16,
     pub username: Option<String>,
     pub password: Option<String>,
@@ -13,17 +13,18 @@ pub struct ProxyConfig {
 
 #[derive(Debug, Serialize, Deserialize, Default, Clone)]
 pub struct Config {
-    pub public_ip: Option<String>,
     pub proxies: Vec<ProxyConfig>,
 }
 
 impl Config {
-    pub fn get_config_path() -> Result<PathBuf> {
+    pub fn get_base_dir() -> Result<PathBuf> {
         let name = env!("CARGO_PKG_NAME");
         let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-        Ok(PathBuf::from(home)
-            .join(format!(".{}", name))
-            .join("config.toml"))
+        Ok(PathBuf::from(home).join(format!(".{}", name)))
+    }
+
+    pub fn get_config_path() -> Result<PathBuf> {
+        Ok(Self::get_base_dir()?.join("config.toml"))
     }
 
     pub fn load() -> Result<Self> {

@@ -1,0 +1,267 @@
+use crate::config::{Config, ProxyConfig};
+use crate::stats::{self, ConnectionTracker};
+use crate::{inbound, systemd, utils};
+use anyhow::Result;
+use crossterm::style::Stylize;
+use std::sync::Arc;
+
+pub fn add(config: &mut Config, port: u16, auth: Option<String>) -> Result<()> {
+    let Some((username, password)) = parse_auth(auth) else {
+        println!("Invalid auth format. Use user:pass");
+        return Ok(());
+    };
+
+    let proxy = ProxyConfig {
+        port,
+        username,
+        password,
+    };
+
+    match config.add_proxy(proxy.clone()) {
+        Some(old) => {
+            println!(
+                "Proxy on port {} overwritten: (User: {}, Pass: {}) → (User: {}, Pass: {})",
+                proxy.port,
+                old.username.as_deref().unwrap_or("-"),
+                old.password.as_deref().unwrap_or("-"),
+                proxy.username.as_deref().unwrap_or("-"),
+                proxy.password.as_deref().unwrap_or("-")
+            );
+        }
+        None => {
+            println!(
+                "Proxy on port {} added to config (HTTP + SOCKS5).",
+                proxy.port
+            );
+        }
+    }
+    config.save()?;
+
+    if systemd::is_active() {
+        println!("Proxik service is running. Restarting to apply changes...");
+        systemd::restart()?;
+    }
+
+    Ok(())
+}
+
+pub fn remove(config: &mut Config, ports: Vec<u16>, all: bool) -> Result<()> {
+    if all {
+        if config.proxies.is_empty() {
+            println!("No proxies found in config.");
+            return Ok(());
+        }
+        config.proxies.clear();
+        config.save()?;
+        println!("All proxies removed from config.");
+        if systemd::is_active() {
+            println!("Proxik service is running. Stopping service...");
+            systemd::stop()?;
+        }
+        return Ok(());
+    }
+
+    let mut removed_any = false;
+    for p in ports {
+        if config.remove_proxy(p).is_some() {
+            println!("Proxy on port {} removed from config.", p);
+            removed_any = true;
+        } else {
+            println!("No proxy found on port {} in config.", p);
+        }
+    }
+
+    if removed_any {
+        config.save()?;
+        if systemd::is_active() {
+            if config.proxies.is_empty() {
+                println!("No proxies left. Stopping service...");
+                systemd::stop()?;
+            } else {
+                println!("Proxik service is running. Restarting to apply changes...");
+                systemd::restart()?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+pub fn list(config: &Config) {
+    if config.proxies.is_empty() {
+        println!("No proxies configured in ~/.proxik/config.toml");
+        return;
+    }
+
+    let public_ip = utils::detect_public_ip();
+
+    struct Row {
+        bind: String,
+        is_running: bool,
+        user: String,
+        pass: String,
+        http_url: String,
+        socks_url: String,
+    }
+
+    let rows: Vec<Row> = config
+        .proxies
+        .iter()
+        .map(|proxy| {
+            let bind = format!("0.0.0.0:{}", proxy.port);
+            let is_running = utils::check_process_name_on_port(proxy.port, "proxik");
+
+            let (http_url, socks_url) = match (&proxy.username, &proxy.password) {
+                (Some(u), Some(p)) => (
+                    format!("http://{}:{}@{}:{}", u, p, public_ip, proxy.port),
+                    format!("socks5h://{}:{}@{}:{}", u, p, public_ip, proxy.port),
+                ),
+                _ => (
+                    format!("http://{}:{}", public_ip, proxy.port),
+                    format!("socks5h://{}:{}", public_ip, proxy.port),
+                ),
+            };
+
+            Row {
+                bind,
+                is_running,
+                user: proxy.username.clone().unwrap_or_else(|| "-".to_string()),
+                pass: proxy.password.clone().unwrap_or_else(|| "-".to_string()),
+                http_url,
+                socks_url,
+            }
+        })
+        .collect();
+
+    let w_bind = rows
+        .iter()
+        .map(|r| r.bind.len())
+        .max()
+        .unwrap_or(0)
+        .max("BIND".len())
+        + 2;
+    let w_status = "STOPPED".len() + 2;
+    let w_user = rows
+        .iter()
+        .map(|r| r.user.len())
+        .max()
+        .unwrap_or(0)
+        .max("USER".len())
+        + 2;
+    let w_pass = rows
+        .iter()
+        .map(|r| r.pass.len())
+        .max()
+        .unwrap_or(0)
+        .max("PASS".len())
+        + 2;
+
+    println!(
+        "{:<w_bind$} {:<w_status$} {:<w_user$} {:<w_pass$} URLS (HTTP / SOCKS5)",
+        "BIND", "STATUS", "USER", "PASS"
+    );
+    println!(
+        "{:-<w_bind$} {:-<w_status$} {:-<w_user$} {:-<w_pass$} {:-<50}",
+        "", "", "", "", ""
+    );
+
+    for r in &rows {
+        let status_padded = format!(
+            "{:<w_status$}",
+            if r.is_running { "RUNNING" } else { "STOPPED" }
+        );
+        let status = if r.is_running {
+            status_padded.green()
+        } else {
+            status_padded.red()
+        };
+
+        println!(
+            "{:<w_bind$} {} {:<w_user$} {:<w_pass$} {} | {}",
+            r.bind,
+            status,
+            r.user,
+            r.pass,
+            r.http_url.as_str().blue(),
+            r.socks_url.as_str().cyan()
+        );
+    }
+}
+
+pub fn serve(config: &Config) -> Result<()> {
+    if config.proxies.is_empty() {
+        tracing::warn!("No proxies configured in ~/.proxik/config.toml");
+        return Ok(());
+    }
+
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(run_proxies(config.proxies.clone()))
+}
+
+async fn run_proxies(proxies: Vec<ProxyConfig>) -> Result<()> {
+    let tracker = ConnectionTracker::new();
+
+    let ipc_tracker = Arc::clone(&tracker);
+    tokio::spawn(async move {
+        if let Err(e) = stats::run_ipc_server(ipc_tracker).await {
+            tracing::error!("IPC stats server error: {}", e);
+        }
+    });
+
+    let mut handles = Vec::with_capacity(proxies.len());
+    for proxy_cfg in proxies {
+        let bind = format!("0.0.0.0:{}", proxy_cfg.port);
+        let port = proxy_cfg.port;
+        let tracker = Arc::clone(&tracker);
+        handles.push(tokio::spawn(async move {
+            if let Err(e) =
+                inbound::run(&bind, port, proxy_cfg.username, proxy_cfg.password, tracker).await
+            {
+                tracing::error!("Inbound server error on {}: {}", bind, e);
+            }
+        }));
+    }
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sigterm) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sigterm.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {
+            tracing::info!("Shutting down (SIGINT)...");
+        }
+        _ = terminate => {
+            tracing::info!("Shutting down (SIGTERM)...");
+        }
+        _ = async {
+            for h in handles {
+                let _ = h.await;
+            }
+        } => {}
+    }
+
+    if let Ok(sock_path) = stats::get_socket_path() {
+        let _ = std::fs::remove_file(sock_path);
+    }
+
+    Ok(())
+}
+
+fn parse_auth(auth: Option<String>) -> Option<(Option<String>, Option<String>)> {
+    match auth {
+        None => Some((None, None)),
+        Some(a) => {
+            let (user, pass) = a.split_once(':')?;
+            Some((Some(user.to_string()), Some(pass.to_string())))
+        }
+    }
+}

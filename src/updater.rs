@@ -122,8 +122,11 @@ pub async fn update() -> Result<()> {
 
     let target_path = format!("/usr/local/bin/{}", name);
 
-    println!("Stopping daemon...");
-    let _ = Command::new(&target_path).arg("stop").output();
+    let was_active = crate::systemd::is_active();
+    if was_active {
+        println!("Stopping proxik service...");
+        let _ = crate::systemd::stop();
+    }
 
     println!("Installing new binary to {}...", target_path);
 
@@ -140,12 +143,13 @@ pub async fn update() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let mut perms = fs::metadata(&target_path)?.permissions();
         perms.set_mode(0o755);
-        #[cfg(unix)]
         fs::set_permissions(&target_path, perms)?;
     }
 
-    println!("Starting daemon...");
-    let _ = Command::new(&target_path).arg("start").spawn()?;
+    if was_active {
+        println!("Starting proxik service...");
+        let _ = crate::systemd::start();
+    }
 
     println!("Successfully updated to v{}!", latest_tag);
 

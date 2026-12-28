@@ -1,17 +1,16 @@
 # Proxik
 
-Lightweight and minimalistic HTTP, HTTPS, and SOCKS5 proxy server written in Rust.
+Lightweight and minimalistic unified HTTP/HTTPS and SOCKS5 proxy server written in Rust.
 
 ## Features
 
-- **SOCKS5 Support**: Full support for TCP and UDP association (NAT-like handling).
-- **Authentication**: User/Password authentication support for SOCKS5.
-- **CLI Management**: Powerful CLI inspired by industry standards.
-- **Single Process Daemon**: Manage all your proxies via a single background process.
-- **Auto-Config**: Save proxies to `~/.proxik/config.toml` and manage them easily via CLI commands.
+- **Unified Port (HTTP + SOCKS5)**: Every configured port automatically accepts both HTTP/HTTPS (`CONNECT`) and SOCKS5 (TCP + UDP association) connections.
+- **Authentication**: Optional `user:pass` authentication for both HTTP and SOCKS5 on the same port.
+- **Systemd Integration**: Managed cleanly via `systemd` (`proxik.service`), auto-installed on `proxik start`.
+- **Realtime Logs**: Stream live logs from `journalctl -u proxik -n 100 -f -o cat`.
+- **Interactive Connection Monitor**: Built-in terminal UI (`proxik top`) showing live active connections, traffic (Sent/Recv), transfer speed, uptime, sorting, and scrolling.
+- **Auto-Config**: Save proxies to `~/.proxik/config.toml` and manage them via CLI commands.
 - **Auto-Update**: Built-in self-update mechanism via GitHub Releases.
-- **Daemon Mode**: Run and manage Proxik as a background service.
-- **HTTPS & Let's Encrypt**: (Planned) Automatic certificate management for HTTPS proxies.
 
 ## Installation
 
@@ -40,58 +39,59 @@ The binary will be available at `target/release/proxik`.
 
 ## Usage
 
-### Run in Foreground
-
-To run all proxies defined in `~/.proxik/config.toml` in the foreground:
-
-```bash
-proxik run
-```
-
-To run a specific proxy on the fly (without saving it to config):
-
-```bash
-proxik run socks5 --port 1080
-```
-
 ### Configuration Management
 
 Manage your `~/.proxik/config.toml` configuration easily:
 
 ```bash
-# Add a new proxy to config
-# Note: If the daemon is running, it will automatically restart to apply changes!
-proxik add socks5 --port 1080 --auth admin:hello
+# Add a new proxy port (accepts both HTTP and SOCKS5)
+# Note: If the systemd service is running, it will automatically restart to apply changes!
+proxik add --port 1080 --auth admin:hello
 
-# Add an HTTP proxy
-proxik add http --port 8080
+# Add a proxy without authentication
+proxik add --port 8080
 
-# Remove a proxy from config by port
+# Remove one or more proxies from config by port
 proxik rm 1080
+proxik rm 1080 8080 5555
 
 # Remove all proxies from config
 proxik rm --all
 ```
 
-### Daemon Management
+### Service Management (systemd)
 
-You can run Proxik in the background as a single daemon process. It will run all proxies defined in your configuration.
+Proxik runs as a `systemd` service (`proxik.service`).
 
 ```bash
-# Start all configured proxies in background
+# Start proxik service (automatically installs and enables proxik.service if missing)
 proxik start
 
-# Restart the daemon
+# Restart proxik service
 proxik restart
 
-# Stop the daemon
+# Stop proxik service
 proxik stop
 
-# View daemon logs
+# Stream realtime logs (journalctl -u proxik -n 100 -f -o cat)
 proxik log
 ```
 
-*Logs and PID files are stored in `~/.proxik/` (`proxik.log`, `proxik.pid`).*
+### Live Connection Monitor
+
+Monitor all active connections in real time with traffic counters and transfer speed:
+
+```bash
+proxik top
+```
+
+Controls:
+- `↑` / `↓`, `j` / `k`, Mouse wheel: Scroll connections
+- `PgUp` / `PgDn`, `Ctrl+u` / `Ctrl+d`: Page up/down
+- `g` / `G`, `Home` / `End`: Jump to top/bottom
+- `s`: Cycle sort column (Speed, Sent, Recv, Duration, Port)
+- `r`: Reverse sort order
+- `q` / `Esc` / `Ctrl+c`: Quit
 
 ### List and Status
 
@@ -103,10 +103,10 @@ proxik ls
 
 Example output:
 ```text
-PROTOCOL   BIND           STATUS    USER      PASS   URL
----------- -------------- --------- --------- ------ ----------------------------------------
-socks5     0.0.0.0:9999   RUNNING   doroved   hello    socks5h://doroved:hello@92.123.135.139:1080
-socks5     0.0.0.0:1099   STOPPED   -       -          socks5h://92.123.135.139:1099
+BIND           STATUS    USER    PASS         URLS (HTTP / SOCKS5)
+-------------- --------- ------- ------------ --------------------------------------------------
+0.0.0.0:1080   RUNNING   admin   hello        http://admin:hello@92.123.135.139:1080 | socks5h://admin:hello@92.123.135.139:1080
+0.0.0.0:8080   STOPPED   -       -            http://92.123.135.139:8080 | socks5h://92.123.135.139:8080
 ```
 
 ### Self-Update
@@ -119,20 +119,17 @@ proxik update
 
 ### Command Overview
 
-- `add`: Add a proxy to configuration.
-  - `socks5`: SOCKS5 protocol.
-    - `-p, --port <PORT>`: Listen port (default: `1080`).
-    - `-a, --auth <user:pass>`: Optional credentials for authentication.
-  - `http`: HTTP protocol.
-    - `-p, --port <PORT>`: Listen port (default: `1080`).
-- `rm <PORT>`: Remove a proxy from configuration.
+- `add`: Add a unified HTTP + SOCKS5 proxy to configuration.
+  - `-p, --port <PORT>`: Listen port (default: `1080`).
+  - `-a, --auth <user:pass>`: Optional credentials for authentication.
+- `rm <PORT>...`: Remove one or more proxies from configuration.
   - `-a, --all`: Remove all proxies from configuration.
-- `run`: Run proxies in foreground. Without arguments, runs all from config. Can accept `socks5`/`http` to run a single proxy on the fly.
-- `start`: Start daemon (runs all configured proxies).
-- `stop`: Stop the background daemon.
-- `restart`: Restart the background daemon.
-- `log`: View daemon logs.
+- `start`: Start `proxik` systemd service (installs unit file if missing).
+- `stop`: Stop `proxik` systemd service.
+- `restart`: Restart `proxik` systemd service.
+- `log`: Stream realtime logs via `journalctl`.
 - `ls`: Show all configured proxies and their status.
+- `top`: Interactive monitor of active connections and traffic.
 - `update`: Update the application from GitHub.
 
 ## Configuration
@@ -141,16 +138,12 @@ Proxies are stored in `~/.proxik/config.toml`.
 
 ```toml
 [[proxies]]
-protocol = "socks5"
 port = 1080
 username = "admin"
 password = "password123"
 
 [[proxies]]
-protocol = "http"
 port = 8080
-username = "admin"
-password = "password123"
 ```
 
 ## License

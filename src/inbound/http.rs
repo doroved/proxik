@@ -1,3 +1,4 @@
+use crate::stats::ConnectionTracker;
 use crate::utils::{format_bytes, resolve_ipv4};
 use anyhow::Result;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -8,41 +9,26 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, upgrade::Upgraded};
 use hyper_util::rt::TokioIo;
 use std::net::SocketAddr;
-use tokio::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+use tokio::net::TcpStream;
 
-pub async fn run(
-    bind_addr: &str,
+pub async fn handle_connection(
+    stream: TcpStream,
+    addr: SocketAddr,
     port: u16,
-    username: Option<String>,
-    password: Option<String>,
-) -> Result<()> {
-    let listener = TcpListener::bind(bind_addr).await?;
-    tracing::info!(
-        "[HTTP:{}] server listening on {}",
-        port,
-        listener.local_addr()?.to_string()
-    );
-
-    let auth = match (username, password) {
-        (Some(u), Some(p)) => Some(format!("{}:{}", u, p)),
-        _ => None,
-    };
-
-    loop {
-        let (stream, addr) = listener.accept().await?;
-        let auth = auth.clone();
-        tokio::spawn(async move {
-            let _ = http1::Builder::new()
-                .preserve_header_case(true)
-                .title_case_headers(true)
-                .serve_connection(
-                    TokioIo::new(stream),
-                    service_fn(move |req| proxy(req, addr, port, auth.clone())),
-                )
-                .with_upgrades()
-                .await;
-        });
-    }
+    auth: Option<(String, String)>,
+    tracker: Arc<ConnectionTracker>,
+) {
+    let auth_str = auth.map(|(u, p)| format!("{}:{}", u, p));
+    let _ = http1::Builder::new()
+        .preserve_header_case(true)
+        .title_case_headers(true)
+        .serve_connection(
+            TokioIo::new(stream),
+            service_fn(move |req| proxy(req, addr, port, auth_str.clone(), Arc::clone(&tracker))),
+        )
+        .with_upgrades()
+        .await;
 }
 
 async fn proxy(
@@ -50,6 +36,7 @@ async fn proxy(
     client_addr: SocketAddr,
     proxy_port: u16,
     auth_required: Option<String>,
+    tracker: Arc<ConnectionTracker>,
 ) -> Result<Response<BoxBody<Bytes, std::io::Error>>, Box<dyn std::error::Error + Send + Sync>> {
     if let Some(expected) = auth_required {
         let authenticated = req
@@ -81,7 +68,7 @@ async fn proxy(
             .unwrap_or_default();
         tokio::spawn(async move {
             if let Ok(upgraded) = hyper::upgrade::on(req).await {
-                let _ = tunnel(upgraded, addr, client_addr, proxy_port).await;
+                let _ = tunnel(upgraded, addr, client_addr, proxy_port, tracker).await;
             }
         });
         Ok(Response::new(BoxBody::new(
@@ -108,9 +95,13 @@ async fn proxy(
             .to_string();
 
         let stream = TcpStream::connect(resolve_ipv4(&target).await?).await?;
+        let guard = tracker.register(proxy_port, "HTTP", client_addr.to_string(), target.clone());
+        let counted_stream = guard.wrap_stream(stream);
+
         let (mut sender, conn) =
-            hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+            hyper::client::conn::http1::handshake(TokioIo::new(counted_stream)).await?;
         tokio::spawn(async move {
+            let _guard = guard;
             let _ = conn.await;
         });
 
@@ -136,16 +127,20 @@ async fn tunnel(
     addr: String,
     client_addr: SocketAddr,
     proxy_port: u16,
+    tracker: Arc<ConnectionTracker>,
 ) -> Result<()> {
-    let mut server = TcpStream::connect(resolve_ipv4(&addr).await?).await?;
+    let server = TcpStream::connect(resolve_ipv4(&addr).await?).await?;
     tracing::info!(
         "[HTTP:{}] {} → connecting to {}",
         proxy_port,
         client_addr,
         addr
     );
+    let guard = tracker.register(proxy_port, "HTTP", client_addr.to_string(), addr.clone());
+    let mut counted_server = guard.wrap_stream(server);
     let start = std::time::Instant::now();
-    let (tx, rx) = tokio::io::copy_bidirectional(&mut TokioIo::new(upgraded), &mut server).await?;
+    let (tx, rx) =
+        tokio::io::copy_bidirectional(&mut TokioIo::new(upgraded), &mut counted_server).await?;
     tracing::info!(
         "[HTTP:{}] {} → {} | Sent: {}, Received: {} | Duration: {}",
         proxy_port,
