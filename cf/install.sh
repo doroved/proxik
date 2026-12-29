@@ -44,7 +44,7 @@ printf "${BLUE}==>${NC} Downloading ${LATEST_TAG} for ${ARCH}...\n"
 DOWNLOAD_URL="https://github.com/$REPO/releases/download/$LATEST_TAG/$ASSET_NAME"
 
 TEMP_DIR=$(mktemp -d)
-curl -L "$DOWNLOAD_URL" -o "$TEMP_DIR/$ASSET_NAME"
+curl -fsSL "$DOWNLOAD_URL" -o "$TEMP_DIR/$ASSET_NAME"
 
 printf "${BLUE}==>${NC} Extracting...\n"
 tar -xzf "$TEMP_DIR/$ASSET_NAME" -C "$TEMP_DIR"
