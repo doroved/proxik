@@ -48,6 +48,8 @@ priv linear struct ActiveTunnel {
     t2c_off: u64,
     client_eof: bool,
     target_eof: bool,
+    client_registered: bool,
+    target_registered: bool,
     tx_bytes: u64,
     rx_bytes: u64,
     closed: bool,
@@ -656,7 +658,7 @@ priv fn handshake_worker(
     std.sync.Shared.release_mutex(move udp_tracker)
 }
 
-priv fn update_tunnel_interest(mut poller: std.sys.Poller, t: ActiveTunnel, slot: u64) needs { std.sys.Poll } {
+priv fn update_tunnel_interest(mut poller: std.sys.Poller, mut t: ActiveTunnel, slot: u64) needs { std.sys.Poll } {
     if t.closed {
         return
     }
@@ -666,27 +668,47 @@ priv fn update_tunnel_interest(mut poller: std.sys.Poller, t: ActiveTunnel, slot
     // Client fd: read if !client_eof && c2t empty; write if t2c has pending bytes
     let c_want_r = !t.client_eof && t.c2t_off >= t.c2t.len()
     let c_want_w = t.t2c_off < t.t2c.len()
-    if c_want_r && c_want_w {
-        let _ = try std.sys.Poll.modify_fd(mut poller, t.client_fd.borrow(), c_tok, std.sys.Interest.of(.Readable).with(.Writable))
-    } else if c_want_r {
-        let _ = try std.sys.Poll.modify_fd(mut poller, t.client_fd.borrow(), c_tok, std.sys.Interest.of(.Readable))
-    } else if c_want_w {
-        let _ = try std.sys.Poll.modify_fd(mut poller, t.client_fd.borrow(), c_tok, std.sys.Interest.of(.Writable))
-    } else {
+    if c_want_r || c_want_w {
+        let c_int = if c_want_r && c_want_w {
+            std.sys.Interest.of(.Readable).with(.Writable)
+        } else if c_want_r {
+            std.sys.Interest.of(.Readable)
+        } else {
+            std.sys.Interest.of(.Writable)
+        }
+        if t.client_registered {
+            let _ = try std.sys.Poll.modify_fd(mut poller, t.client_fd.borrow(), c_tok, c_int)
+        } else {
+            if (try std.sys.Poll.register_fd(mut poller, t.client_fd.borrow(), c_tok, c_int)) is .Ok(()) {
+                t.client_registered = true
+            }
+        }
+    } else if t.client_registered {
         let _ = try std.sys.Poll.deregister_fd(mut poller, t.client_fd.borrow())
+        t.client_registered = false
     }
 
     // Target fd: read if !target_eof && t2c empty; write if c2t has pending bytes
     let t_want_r = !t.target_eof && t.t2c_off >= t.t2c.len()
     let t_want_w = t.c2t_off < t.c2t.len()
-    if t_want_r && t_want_w {
-        let _ = try std.sys.Poll.modify_fd(mut poller, t.target_fd.borrow(), t_tok, std.sys.Interest.of(.Readable).with(.Writable))
-    } else if t_want_r {
-        let _ = try std.sys.Poll.modify_fd(mut poller, t.target_fd.borrow(), t_tok, std.sys.Interest.of(.Readable))
-    } else if t_want_w {
-        let _ = try std.sys.Poll.modify_fd(mut poller, t.target_fd.borrow(), t_tok, std.sys.Interest.of(.Writable))
-    } else {
+    if t_want_r || t_want_w {
+        let t_int = if t_want_r && t_want_w {
+            std.sys.Interest.of(.Readable).with(.Writable)
+        } else if t_want_r {
+            std.sys.Interest.of(.Readable)
+        } else {
+            std.sys.Interest.of(.Writable)
+        }
+        if t.target_registered {
+            let _ = try std.sys.Poll.modify_fd(mut poller, t.target_fd.borrow(), t_tok, t_int)
+        } else {
+            if (try std.sys.Poll.register_fd(mut poller, t.target_fd.borrow(), t_tok, t_int)) is .Ok(()) {
+                t.target_registered = true
+            }
+        }
+    } else if t.target_registered {
         let _ = try std.sys.Poll.deregister_fd(mut poller, t.target_fd.borrow())
+        t.target_registered = false
     }
 }
 
@@ -872,6 +894,8 @@ pub fn run_server(cfg: proxik.config.Config) needs { std.tasks.Tasks, std.sys.Ne
                             t2c_off: 0,
                             client_eof: false,
                             target_eof: false,
+                            client_registered: true,
+                            target_registered: true,
                             tx_bytes: 0,
                             rx_bytes: 0,
                             closed: false,
@@ -879,7 +903,7 @@ pub fn run_server(cfg: proxik.config.Config) needs { std.tasks.Tasks, std.sys.Ne
                         if tun.c2t.len() > 0 {
                             flush_c2t(mut tun, mut total_tx)
                         }
-                        update_tunnel_interest(mut poller, tun, slot)
+                        update_tunnel_interest(mut poller, mut tun, slot)
                         tunnels.push_linear(move tun)
                     }
                     .Err(_) => break
@@ -948,7 +972,7 @@ pub fn run_server(cfg: proxik.config.Config) needs { std.tasks.Tasks, std.sys.Ne
                             if ev.writable && tunnels[slot].t2c_off < tunnels[slot].t2c.len() {
                                 flush_t2c(mut tunnels[slot], mut total_rx)
                             }
-                            if !tunnels[slot].closed && ev.readable && !tunnels[slot].client_eof && tunnels[slot].c2t_off >= tunnels[slot].c2t.len() {
+                            if !tunnels[slot].closed && (ev.readable || ev.hangup || ev.error) && !tunnels[slot].client_eof && tunnels[slot].c2t_off >= tunnels[slot].c2t.len() {
                                 scratch.clear()
                                 let r = try std.sys.Net.recv_upto(tunnels[slot].client_fd, mut scratch, CHUNK_SIZE)
                                 if r is .Ok(n) {
@@ -966,12 +990,14 @@ pub fn run_server(cfg: proxik.config.Config) needs { std.tasks.Tasks, std.sys.Ne
                                         tunnels[slot].closed = true
                                     }
                                 }
+                            } else if !tunnels[slot].closed && ev.error {
+                                tunnels[slot].closed = true
                             }
                         } else {
                             if ev.writable && tunnels[slot].c2t_off < tunnels[slot].c2t.len() {
                                 flush_c2t(mut tunnels[slot], mut total_tx)
                             }
-                            if !tunnels[slot].closed && ev.readable && !tunnels[slot].target_eof && tunnels[slot].t2c_off >= tunnels[slot].t2c.len() {
+                            if !tunnels[slot].closed && (ev.readable || ev.hangup || ev.error) && !tunnels[slot].target_eof && tunnels[slot].t2c_off >= tunnels[slot].t2c.len() {
                                 scratch.clear()
                                 let r = try std.sys.Net.recv_upto(tunnels[slot].target_fd, mut scratch, CHUNK_SIZE)
                                 if r is .Ok(n) {
@@ -989,6 +1015,8 @@ pub fn run_server(cfg: proxik.config.Config) needs { std.tasks.Tasks, std.sys.Ne
                                         tunnels[slot].closed = true
                                     }
                                 }
+                            } else if !tunnels[slot].closed && ev.error {
+                                tunnels[slot].closed = true
                             }
                         }
 
@@ -999,7 +1027,7 @@ pub fn run_server(cfg: proxik.config.Config) needs { std.tasks.Tasks, std.sys.Ne
                             tunnels[slot].closed = true
                         }
                         if !tunnels[slot].closed {
-                            update_tunnel_interest(mut poller, tunnels[slot], slot)
+                            update_tunnel_interest(mut poller, mut tunnels[slot], slot)
                         }
                     }
                 }
@@ -1024,7 +1052,7 @@ pub fn run_server(cfg: proxik.config.Config) needs { std.tasks.Tasks, std.sys.Ne
                         std.sys.Net.close_quiet(move target_fd)
                     } else {
                         let new_slot = kept.len()
-                        update_tunnel_interest(mut poller, t, new_slot)
+                        update_tunnel_interest(mut poller, mut t, new_slot)
                         kept.push_linear(move t)
                     }
                 }
