@@ -1,22 +1,40 @@
-# Proxik (Blood Edition)
+# Proxik (Blood + epoll Edition)
 
 > [!NOTE]
-> **This `blood` branch is an experimental zero-dependency rewrite of Proxik in the [Blood](https://github.com/anomalyco/blood) programming language (`blood 0.0.25`, pure `std`).**
-> For the production Rust version and prebuilt Linux releases, see the [`main`](https://github.com/doroved/proxik/tree/main) branch.
-> See [BENCHMARKS.md](BENCHMARKS.md) for Rust vs Blood comparisons (build time, binary size, startup latency, and throughput).
+> **This `blood-epoll` branch is an experimental zero-dependency rewrite of Proxik in [Blood](https://github.com/anomalyco/blood) (`blood 0.0.25`, pure `std`) using a unified single-thread `epoll`/`kqueue` (`std.sys.Poll`) event loop.**
+>
+> - **Linux footprint**: **6 threads**, **~1.3 MiB idle RSS**, **~932 KB** static musl binary.
+> - For the simpler worker-pool Blood implementation (64 workers/port), see the [`blood`](https://github.com/doroved/proxik/tree/blood) branch.
+> - For the production Rust (`tokio`) version and prebuilt Linux releases, see the [`main`](https://github.com/doroved/proxik/tree/main) branch.
+> - See [BENCHMARKS.md](BENCHMARKS.md) for Rust vs Blood comparisons.
 
-Lightweight, zero-dependency unified HTTP/HTTPS and SOCKS5 proxy server written in Blood.
+Lightweight, zero-dependency unified HTTP/HTTPS and SOCKS5 proxy server written in Blood on top of `epoll`/`kqueue`.
 
 ## Features
 
+- **Single-Thread `epoll`/`kqueue` Data Plane**: All TCP listeners, active TCP tunnels, and Unix-socket IPC run in one non-blocking `std.sys.Poll` event loop, paired with a small 4-thread pool for blocking DNS resolution and initial HTTP/SOCKS5 handshakes (~6 threads total, ~1.3 MiB idle RSS on Linux).
 - **Zero External Dependencies**: Built entirely on Blood's `std` (`std.sys.Net`, `std.sys.Poll`, `std.sys.Unix`, `std.sys.Dns`, `std.tasks`, `std.json`, `std.enc`).
-- **Tiny Native Binary**: ~766 KB (`--opt 3 --lto full`) or **~478 KB** (`--opt z --lto full`), automatically stripped by Blood in release mode.
+- **Tiny Native Binary**: ~800 KB on macOS or **~932 KB** static Linux x86_64 musl (`--opt 3 --lto full`), automatically stripped by Blood in release mode.
 - **Unified Port (HTTP + SOCKS5)**: Every configured port automatically accepts both HTTP/HTTPS (`CONNECT`) and SOCKS5 (TCP + UDP association) connections.
 - **Authentication**: Optional `user:pass` authentication for both HTTP and SOCKS5 on the same port.
 - **Systemd Integration**: Managed via `systemd` (`proxik.service`), auto-installed on `proxik start`.
 - **Realtime Logs**: Stream live logs from `journalctl -u proxik -n 100 -f -o cat`.
 - **Interactive Connection Monitor**: Built-in ANSI terminal UI (`proxik top`) showing live active connections, traffic (Sent/Recv), transfer speed, uptime, pause, sorting, and scrolling.
 - **Per-Port Control**: Enable/disable individual ports (`proxik start <port>` / `proxik stop <port>`) without removing them from `~/.proxik/config.toml`.
+
+## Architecture (`blood-epoll`)
+
+```text
+  [ Main Event Loop Thread (std.sys.Poll: epoll / kqueue) ]
+    ├── All enabled TCP proxy listeners (non-blocking accept)
+    ├── All active TCP tunnels (non-blocking read/write + backpressure)
+    └── Unix-socket IPC server (~/.proxik/proxik.sock for `proxik top`)
+           ▲                          │
+           │ ready_ch + Waker         │ accept_ch
+           │                          ▼
+  [ 4 Shared Handshake Workers (std.tasks) ]
+    └── HTTP/SOCKS5 handshake, auth, DNS resolve, upstream connect, SOCKS5 UDP
+```
 
 ## Prerequisites
 
@@ -32,13 +50,13 @@ export PATH="$HOME/.blood/bin:$PATH"
 ### Using `make` (Recommended)
 
 ```bash
-# Release build optimized for speed (--opt 3 --lto full) -> ./proxik (~766 KB)
+# Release build optimized for speed (--opt 3 --lto full) -> ./proxik
 make build
 
-# Release build optimized for size (--opt z --lto full) -> ./proxik (~478 KB)
+# Release build optimized for size (--opt z --lto full) -> ./proxik
 make build-small
 
-# Cross-compile static Linux x86_64 musl binary from macOS -> ./proxik-linux (~887 KB)
+# Cross-compile static Linux x86_64 musl binary from macOS -> ./proxik-linux (~932 KB)
 # Requires: brew install FiloSottile/musl-cross/musl-cross
 make build-linux
 make build-linux-small
@@ -78,7 +96,7 @@ src/
 ├── main.blood        # CLI entry point & argument parsing
 ├── commands.blood    # Command handlers (add, rm, start, stop, ls, serve, uninstall)
 ├── config.blood      # ~/.proxik/config.toml parser & serializer
-├── inbound.blood     # Unified HTTP/HTTPS + RFC 1928/1929 SOCKS5 (TCP + UDP) & Poll copy loop
+├── inbound.blood     # Unified epoll/kqueue event loop, HTTP/HTTPS + RFC 1928/1929 SOCKS5 (TCP + UDP)
 ├── stats.blood       # Live connection tracker & Unix-socket IPC (~/.proxik/proxik.sock)
 ├── tui.blood         # Interactive `proxik top` monitor
 ├── systemd.blood     # systemd service management & journalctl logs
