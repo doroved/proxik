@@ -1,0 +1,118 @@
+namespace proxik.systemd
+
+pub const SERVICE_NAME: str = "proxik"
+pub const SERVICE_PATH: str = "/etc/systemd/system/proxik.service"
+
+pub fn service_exists() -> bool needs { std.sys.Fs, std.sys.Process } {
+    (std.sys.Fs.exists(SERVICE_PATH) ?? false) || proxik.utils.cmd_quiet_ok("systemctl", ["cat", SERVICE_NAME])
+}
+
+pub fn is_active() -> bool needs { std.sys.Process } {
+    proxik.utils.cmd_quiet_ok("systemctl", ["is-active", "--quiet", SERVICE_NAME])
+}
+
+priv fn run_systemctl(args: [str]) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let out = proxik.utils.cmd_capture("systemctl", args) catch {
+        e => {
+            std.sys.Stdio.eprintln("Failed to execute systemctl: ${e.path}")
+            return false
+        }
+    }
+    if !proxik.utils.is_exit_ok(out.status) {
+        std.sys.Stdio.eprintln("systemctl failed: ${out.stderr.trim()}")
+        return false
+    }
+    true
+}
+
+pub fn install_service() -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !proxik.utils.require_root() {
+        return false
+    }
+
+    let exe_path = std.sys.Process.self_path() catch { _ => "/usr/local/bin/proxik" }
+    let unit = "[Unit]\nDescription=Proxik Service\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\n\nUser=root\n\nExecStart=${exe_path} serve\nRestart=always\nRestartSec=3\n\n[Install]\nWantedBy=multi-user.target\n"
+
+    proxik.utils.println("Installing systemd service at ${SERVICE_PATH}...")
+    if (try std.sys.write_text(SERVICE_PATH, unit)) is .Err(_) {
+        std.sys.Stdio.eprintln("Failed to write systemd service file at ${SERVICE_PATH}")
+        return false
+    }
+
+    if !run_systemctl(["daemon-reload"]) {
+        return false
+    }
+    if !run_systemctl(["enable", SERVICE_NAME]) {
+        return false
+    }
+
+    proxik.utils.println("Systemd service '${SERVICE_NAME}' installed and enabled.")
+    true
+}
+
+pub fn start() -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !proxik.utils.require_root() {
+        return false
+    }
+    if !service_exists() {
+        if !install_service() {
+            return false
+        }
+    }
+    if !run_systemctl(["start", SERVICE_NAME]) {
+        return false
+    }
+    proxik.utils.println("Proxik service started.")
+    true
+}
+
+pub fn stop() -> bool needs { std.sys.Process, std.sys.Stdio } {
+    if !proxik.utils.require_root() {
+        return false
+    }
+    if !run_systemctl(["stop", SERVICE_NAME]) {
+        return false
+    }
+    proxik.utils.println("Proxik service stopped.")
+    true
+}
+
+pub fn restart() -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !proxik.utils.require_root() {
+        return false
+    }
+    if !service_exists() {
+        if !install_service() {
+            return false
+        }
+    }
+    if !run_systemctl(["restart", SERVICE_NAME]) {
+        return false
+    }
+    proxik.utils.println("Proxik service restarted.")
+    true
+}
+
+pub fn show_logs() needs { std.sys.Process } {
+    let _ = proxik.utils.cmd_inherit("journalctl", ["-u", SERVICE_NAME, "-n", "100", "-f", "-o", "cat"])
+}
+
+pub fn remove_service() -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !proxik.utils.require_root() {
+        return false
+    }
+    if is_active() {
+        if !run_systemctl(["stop", SERVICE_NAME]) {
+            return false
+        }
+        proxik.utils.println("Proxik service stopped.")
+    }
+    let _ = proxik.utils.cmd_quiet_ok("systemctl", ["disable", SERVICE_NAME])
+    if std.sys.Fs.exists(SERVICE_PATH) ?? false {
+        let _ = proxik.utils.cmd_quiet_ok("rm", ["-f", SERVICE_PATH])
+        proxik.utils.println("Removed systemd service file: ${SERVICE_PATH}")
+    }
+    let _ = proxik.utils.cmd_quiet_ok("systemctl", ["daemon-reload"])
+    let _ = proxik.utils.cmd_quiet_ok("systemctl", ["reset-failed", SERVICE_NAME])
+    true
+}

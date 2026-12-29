@@ -1,0 +1,232 @@
+namespace proxik.stats
+
+@derive(std.Json)
+pub struct ConnectionSnapshot {
+    pub id: u64,
+    pub port: u16,
+    pub protocol: str,
+    pub client: str,
+    pub target: str,
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+    pub duration_ms: u64,
+}
+
+@derive(std.Json)
+pub struct StatsSnapshot {
+    pub total_tx_bytes: u64,
+    pub total_rx_bytes: u64,
+    pub uptime_ms: u64,
+    pub connections: Vec<ConnectionSnapshot>,
+}
+
+pub struct ActiveConnection {
+    pub id: u64,
+    pub port: u16,
+    pub protocol: str,
+    pub client: str,
+    pub target: str,
+    pub started_ns: u64,
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+}
+
+pub struct TrackerState {
+    pub started_ns: u64,
+    pub next_id: u64,
+    pub total_tx_bytes: u64,
+    pub total_rx_bytes: u64,
+    pub connections: Vec<ActiveConnection>,
+}
+
+pub fn new_tracker() -> std.sync.Shared<std.sync.Mutex<TrackerState>> needs { std.sys.Clock } {
+    let state = TrackerState {
+        started_ns: std.sys.Clock.now(),
+        next_id: 1,
+        total_tx_bytes: 0,
+        total_rx_bytes: 0,
+        connections: Vec.new(),
+    }
+    std.sync.Shared.new_mutex(move state)
+}
+
+pub fn register_conn(
+    tracker: view std.sync.Shared<std.sync.Mutex<TrackerState>>,
+    port: u16,
+    protocol: str,
+    client: str,
+    target: str,
+) -> u64 needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    let proto_c = protocol.clone()
+    let client_c = client.clone()
+    let target_c = target.clone()
+    std.sync.Shared.with_mutex(tracker, |mut st| {
+        let id = st.next_id
+        st.next_id += 1
+        st.connections.push(ActiveConnection {
+            id: id,
+            port: port,
+            protocol: move proto_c,
+            client: move client_c,
+            target: move target_c,
+            started_ns: now_ns,
+            tx_bytes: 0,
+            rx_bytes: 0,
+        })
+        id
+    })
+}
+
+pub fn add_bytes(
+    tracker: view std.sync.Shared<std.sync.Mutex<TrackerState>>,
+    id: u64,
+    tx: u64,
+    rx: u64,
+) {
+    if tx == 0 && rx == 0 {
+        return
+    }
+    std.sync.Shared.with_mutex(tracker, |mut st| {
+        st.total_tx_bytes += tx
+        st.total_rx_bytes += rx
+        for i in 0..st.connections.len() {
+            if st.connections[i].id == id {
+                st.connections[i].tx_bytes += tx
+                st.connections[i].rx_bytes += rx
+                break
+            }
+        }
+    })
+}
+
+pub fn remove_conn(
+    tracker: view std.sync.Shared<std.sync.Mutex<TrackerState>>,
+    id: u64,
+) -> (u64, u64) {
+    std.sync.Shared.with_mutex(tracker, |mut st| {
+        let tx: u64 = 0
+        let rx: u64 = 0
+        let kept: Vec<ActiveConnection> = Vec.new()
+        for i in 0..st.connections.len() {
+            let c = st.connections[i]
+            if c.id == id {
+                tx = c.tx_bytes
+                rx = c.rx_bytes
+            } else {
+                kept.push(ActiveConnection {
+                    id: c.id,
+                    port: c.port,
+                    protocol: c.protocol.clone(),
+                    client: c.client.clone(),
+                    target: c.target.clone(),
+                    started_ns: c.started_ns,
+                    tx_bytes: c.tx_bytes,
+                    rx_bytes: c.rx_bytes,
+                })
+            }
+        }
+        st.connections = move kept
+        (tx, rx)
+    })
+}
+
+pub fn take_snapshot(
+    tracker: view std.sync.Shared<std.sync.Mutex<TrackerState>>,
+) -> StatsSnapshot needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    std.sync.Shared.with_mutex(tracker, |mut st| {
+        let conns: Vec<ConnectionSnapshot> = Vec.new()
+        for i in 0..st.connections.len() {
+            let c = st.connections[i]
+            let dur_ns = if now_ns >= c.started_ns { now_ns - c.started_ns } else { 0 }
+            conns.push(ConnectionSnapshot {
+                id: c.id,
+                port: c.port,
+                protocol: c.protocol.clone(),
+                client: c.client.clone(),
+                target: c.target.clone(),
+                tx_bytes: c.tx_bytes,
+                rx_bytes: c.rx_bytes,
+                duration_ms: dur_ns / 1_000_000,
+            })
+        }
+        let up_ns = if now_ns >= st.started_ns { now_ns - st.started_ns } else { 0 }
+        StatsSnapshot {
+            total_tx_bytes: st.total_tx_bytes,
+            total_rx_bytes: st.total_rx_bytes,
+            uptime_ms: up_ns / 1_000_000,
+            connections: move conns,
+        }
+    })
+}
+
+priv fn serve_ipc_client(
+    move fd: std.os.Fd,
+    move tracker: std.sync.Shared<std.sync.Mutex<TrackerState>>,
+) needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        let snap = take_snapshot(tracker)
+        let line = "${std.json.encode(snap)}\n"
+        let raw = std.bytes.of_str(line)
+        if (try std.sys.Net.send(fd, raw.view_of())) is .Err(_) {
+            break
+        }
+        std.sys.Clock.sleep(std.time.seconds(2))
+    }
+    std.sys.Net.close_quiet(move fd)
+    std.sync.Shared.release_mutex(move tracker)
+}
+
+pub fn run_ipc_server(
+    sock_path: str,
+    move tracker: std.sync.Shared<std.sync.Mutex<TrackerState>>,
+) needs { std.tasks.Tasks, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let base_dir = proxik.config.get_base_dir()
+    let _ = try std.sys.Fs.make_dir_all(base_dir)
+    if std.sys.Fs.exists(sock_path) ?? false {
+        let _ = proxik.utils.cmd_quiet_ok("rm", ["-f", sock_path.clone()])
+    }
+
+    match (try std.sys.Unix.listen(sock_path.clone(), 16)) {
+        .Ok(listener) => {
+            let ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(16)
+            scope {
+                let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+                for _ in 0..8 {
+                    let t = fork {
+                        let tr = tracker.share()
+                        loop {
+                            let fd = ch.recv() catch { _ => break }
+                            serve_ipc_client(move fd, tr.share())
+                        }
+                        std.sync.Shared.release_mutex(move tr)
+                    }
+                    workers.push_linear(move t)
+                }
+
+                loop {
+                    match (try std.sys.Unix.accept(listener)) {
+                        .Ok(client_fd) => {
+                            match ch.try_send(move client_fd) {
+                                .Ok(()) => {}
+                                .Err(.Full { item: fd }) => std.sys.Net.close_quiet(move fd)
+                                .Err(.Closed { item: fd }) => {
+                                    std.sys.Net.close_quiet(move fd)
+                                    break
+                                }
+                            }
+                        }
+                        .Err(_) => break
+                    }
+                }
+                std.sync.Channel.close(ch)
+                workers.drain_with { move t => std.tasks.Task.join_ok(move t) }
+            }
+            std.sync.Channel.close_drain(move ch) { move fd => std.sys.Net.close_quiet(move fd) }
+            std.sys.Net.close_quiet(move listener)
+        }
+        .Err(_) => {}
+    }
+    std.sync.Shared.release_mutex(move tracker)
+}

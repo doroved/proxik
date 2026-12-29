@@ -1,0 +1,222 @@
+namespace proxik.config
+
+pub struct ProxyConfig {
+    pub port: u16,
+    pub username: Option<str>,
+    pub password: Option<str>,
+    pub enabled: bool,
+}
+
+pub struct Config {
+    pub proxies: Vec<ProxyConfig>,
+}
+
+pub fn get_base_dir() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    std.path.join(home, ".proxik")
+}
+
+pub fn get_config_path() -> str needs { std.sys.Env } {
+    std.path.join(get_base_dir(), "config.toml")
+}
+
+pub fn get_socket_path() -> str needs { std.sys.Env } {
+    std.path.join(get_base_dir(), "proxik.sock")
+}
+
+pub fn empty_config() -> Config {
+    Config { proxies: Vec.new() }
+}
+
+priv fn unquote_toml(v: str) -> str {
+    let t = v.trim().clone()
+    if t.len() >= 2 && t.starts_with("\"") && t.ends_with("\"") {
+        let inner = t[1..(t.len() - 1)].clone()
+        inner.replace("\\\"", "\"").replace("\\\\", "\\")
+    } else {
+        t
+    }
+}
+
+priv fn escape_toml(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\"", "\\\"")
+}
+
+pub fn load() -> Config needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = get_config_path()
+    if !(std.sys.Fs.exists(path)?) {
+        return empty_config()
+    }
+    let content = std.sys.Fs.read_text(path)?
+    parse_toml(content)
+}
+
+pub fn parse_toml(content: str) -> Config {
+    let proxies: Vec<ProxyConfig> = Vec.new()
+    let in_proxy = false
+    let cur_port: u16 = 0
+    let has_port = false
+    let cur_user: Option<str> = .None
+    let cur_pass: Option<str> = .None
+    let cur_enabled = true
+
+    let lines = content.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        if line == "[[proxies]]" {
+            if in_proxy && has_port {
+                proxies.push(ProxyConfig {
+                    port: cur_port,
+                    username: cur_user,
+                    password: cur_pass,
+                    enabled: cur_enabled,
+                })
+            }
+            in_proxy = true
+            cur_port = 0
+            has_port = false
+            cur_user = .None
+            cur_pass = .None
+            cur_enabled = true
+            continue
+        }
+        if !in_proxy {
+            continue
+        }
+        if (try line.find("=")) is .Ok(eq_idx) {
+            let key = line[0..eq_idx].trim()
+            let val = line[(eq_idx + 1)..line.len()].trim()
+            match key {
+                "port" => {
+                    let parsed: Option<u64> = try std.num.parse_u64(val)
+                    if parsed is .Some(p) {
+                        if p <= 65535 {
+                            cur_port = p.to_u16()
+                            has_port = true
+                        }
+                    }
+                }
+                "username" => {
+                    cur_user = .Some(unquote_toml(val))
+                }
+                "password" => {
+                    cur_pass = .Some(unquote_toml(val))
+                }
+                "enabled" => {
+                    cur_enabled = val != "false"
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if in_proxy && has_port {
+        proxies.push(ProxyConfig {
+            port: cur_port,
+            username: cur_user,
+            password: cur_pass,
+            enabled: cur_enabled,
+        })
+    }
+
+    Config { proxies: proxies }
+}
+
+pub fn serialize_toml(cfg: Config) -> str {
+    let out = ""
+    for i in 0..cfg.proxies.len() {
+        let p = cfg.proxies[i]
+        out.push("[[proxies]]\n")
+        out.push("port = ${p.port}\n")
+        if p.username is .Some(u) {
+            out.push("username = \"${escape_toml(u)}\"\n")
+        }
+        if p.password is .Some(pw) {
+            out.push("password = \"${escape_toml(pw)}\"\n")
+        }
+        out.push("enabled = ${if p.enabled { "true" } else { "false" }}\n\n")
+    }
+    out
+}
+
+pub fn save(cfg: Config) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = get_base_dir()
+    if !(std.sys.Fs.exists(dir)?) {
+        std.sys.Fs.make_dir_all(dir)?
+    }
+    let path = get_config_path()
+    std.sys.write_text(path, serialize_toml(cfg))?
+}
+
+priv fn clone_opt_str(o: Option<str>) -> Option<str> {
+    if o is .Some(s) {
+        .Some(s.clone())
+    } else {
+        .None
+    }
+}
+
+pub fn add_proxy(mut cfg: Config, move proxy: ProxyConfig) -> Option<ProxyConfig> {
+    for i in 0..cfg.proxies.len() {
+        if cfg.proxies[i].port == proxy.port {
+            let old = ProxyConfig {
+                port: cfg.proxies[i].port,
+                username: clone_opt_str(cfg.proxies[i].username),
+                password: clone_opt_str(cfg.proxies[i].password),
+                enabled: cfg.proxies[i].enabled,
+            }
+            cfg.proxies[i] = move proxy
+            return .Some(old)
+        }
+    }
+    cfg.proxies.push(move proxy)
+    .None
+}
+
+pub fn remove_proxy(mut cfg: Config, port: u16) -> Option<ProxyConfig> {
+    let next: Vec<ProxyConfig> = Vec.new()
+    let removed: Option<ProxyConfig> = .None
+    for i in 0..cfg.proxies.len() {
+        let p = cfg.proxies[i]
+        if p.port == port && removed.is_none() {
+            removed = .Some(ProxyConfig {
+                port: p.port,
+                username: clone_opt_str(p.username),
+                password: clone_opt_str(p.password),
+                enabled: p.enabled,
+            })
+        } else {
+            next.push(ProxyConfig {
+                port: p.port,
+                username: clone_opt_str(p.username),
+                password: clone_opt_str(p.password),
+                enabled: p.enabled,
+            })
+        }
+    }
+    cfg.proxies = move next
+    removed
+}
+
+pub fn set_enabled(mut cfg: Config, port: u16, enabled: bool) -> Option<bool> {
+    for i in 0..cfg.proxies.len() {
+        if cfg.proxies[i].port == port {
+            let changed = cfg.proxies[i].enabled != enabled
+            cfg.proxies[i].enabled = enabled
+            return .Some(changed)
+        }
+    }
+    .None
+}
+
+pub fn has_enabled_proxies(cfg: Config) -> bool {
+    for i in 0..cfg.proxies.len() {
+        if cfg.proxies[i].enabled {
+            return true
+        }
+    }
+    false
+}

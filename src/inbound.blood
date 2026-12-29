@@ -1,0 +1,726 @@
+namespace proxik.inbound
+
+pub const SOCKS_VERSION: u8 = 5
+pub const USERPASS_VERSION: u8 = 1
+
+priv fn recv_exact(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    mut pos: u64,
+    needed: u64,
+) -> bool needs { std.sys.Net } {
+    while buf.len() - pos < needed {
+        let n = std.sys.Net.recv_upto(fd, mut buf, 4096) catch { _ => return false }
+        if n == 0 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn send_all_slice(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net } {
+    let res = try std.sys.Net.send(fd, data)
+    res is .Ok(_)
+}
+
+/// Non-blocking bidirectional copy using std.sys.Poll (kqueue/epoll).
+pub fn copy_bidirectional(
+    client_fd: std.os.Fd,
+    target_fd: std.os.Fd,
+    tracker: view std.sync.Shared<std.sync.Mutex<proxik.stats.TrackerState>>,
+    conn_id: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    let _ = try std.sys.Net.set_nonblocking(client_fd, true)
+    let _ = try std.sys.Net.set_nonblocking(target_fd, true)
+
+    let poller = std.sys.Poll.open() catch { _ => return }
+    let r_int = std.sys.Interest.of(.Readable)
+    let _ = try std.sys.Poll.register_fd(mut poller, client_fd.borrow(), std.sys.Token { raw: 1 }, r_int)
+    let _ = try std.sys.Poll.register_fd(mut poller, target_fd.borrow(), std.sys.Token { raw: 2 }, r_int)
+
+    let events: Vec<std.sys.PollEvent> = Vec.new()
+    let c_buf = std.bytes.Bytes.with_capacity(16384)
+    let t_buf = std.bytes.Bytes.with_capacity(16384)
+    let client_eof = false
+    let target_eof = false
+
+    while !(client_eof && target_eof) {
+        let n_ev = std.sys.Poll.wait(mut poller, mut events, .Some(30_000_000_000)) catch { _ => break }
+        if n_ev == 0 {
+            continue
+        }
+
+        for i in 0..events.len() {
+            let ev = events[i]
+            if ev.token.raw == 1 && !client_eof {
+                loop {
+                    c_buf.clear()
+                    let r = try std.sys.Net.recv_upto(client_fd, mut c_buf, 16384)
+                    if r is .Ok(n) {
+                        if n == 0 {
+                            client_eof = true
+                            let _ = try std.sys.Net.shutdown_write(target_fd)
+                            let _ = try std.sys.Poll.deregister_fd(mut poller, client_fd.borrow())
+                            break
+                        }
+                        if !send_blocking_retry(target_fd, c_buf.view_of()) {
+                            client_eof = true
+                            target_eof = true
+                            break
+                        }
+                        proxik.stats.add_bytes(tracker, conn_id, n, 0)
+                    } else if r is .Err(e) {
+                        if e.kind == .WouldBlock {
+                            break
+                        }
+                        client_eof = true
+                        target_eof = true
+                        break
+                    }
+                }
+            } else if ev.token.raw == 2 && !target_eof {
+                loop {
+                    t_buf.clear()
+                    let r = try std.sys.Net.recv_upto(target_fd, mut t_buf, 16384)
+                    if r is .Ok(n) {
+                        if n == 0 {
+                            target_eof = true
+                            let _ = try std.sys.Net.shutdown_write(client_fd)
+                            let _ = try std.sys.Poll.deregister_fd(mut poller, target_fd.borrow())
+                            break
+                        }
+                        if !send_blocking_retry(client_fd, t_buf.view_of()) {
+                            client_eof = true
+                            target_eof = true
+                            break
+                        }
+                        proxik.stats.add_bytes(tracker, conn_id, 0, n)
+                    } else if r is .Err(e) {
+                        if e.kind == .WouldBlock {
+                            break
+                        }
+                        client_eof = true
+                        target_eof = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = try std.sys.Poll.close(mut poller)
+}
+
+priv fn send_blocking_retry(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let total = data.len
+    if total == 0 {
+        return true
+    }
+    let tx = std.bytes.Bytes.with_capacity(total)
+    tx.push_bytes(data)
+    let sent: u64 = 0
+    while sent < total {
+        let r = try std.sys.Net.send_from(fd, tx, sent)
+        if r is .Ok(n) {
+            if n == 0 {
+                return false
+            }
+            sent += n
+        } else if r is .Err(e) {
+            if e.kind == .WouldBlock {
+                // Wait briefly until writable
+                let wp = std.sys.Poll.open() catch { _ => return false }
+                let w_int = std.sys.Interest.of(.Writable)
+                let _ = try std.sys.Poll.register_fd(mut wp, fd.borrow(), std.sys.Token { raw: 1 }, w_int)
+                let evs: Vec<std.sys.PollEvent> = Vec.new()
+                let n_ev = std.sys.Poll.wait(mut wp, mut evs, .Some(10_000_000_000)) catch { _ => 0 }
+                let _ = try std.sys.Poll.close(mut wp)
+                if n_ev == 0 {
+                    return false
+                }
+            } else {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn send_socks_reply(fd: std.os.Fd, rep: u8, ip: std.sys.Ipv4Addr, port: u16) -> bool needs { std.sys.Net } {
+    let reply = std.bytes.Bytes.with_capacity(10)
+    reply.push_byte(SOCKS_VERSION)
+    reply.push_byte(rep)
+    reply.push_byte(0)
+    reply.push_byte(1) // IPv4
+    let o = ip.octets()
+    reply.push_byte(o[0])
+    reply.push_byte(o[1])
+    reply.push_byte(o[2])
+    reply.push_byte(o[3])
+    reply.push_u16_be(port)
+    send_all_slice(fd, reply.view_of())
+}
+
+priv fn handle_socks5(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    port: u16,
+    auth_user: Option<str>,
+    auth_pass: Option<str>,
+    tracker: view std.sync.Shared<std.sync.Mutex<proxik.stats.TrackerState>>,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } {
+    let pos: u64 = 0
+    if !recv_exact(fd, mut buf, mut pos, 2) {
+        return
+    }
+    let ver = buf.view_of()[pos]
+    let nmethods = buf.view_of()[pos + 1].to_u64()
+    pos += 2
+    if ver != SOCKS_VERSION {
+        return
+    }
+    if !recv_exact(fd, mut buf, mut pos, nmethods) {
+        return
+    }
+
+    let has_noauth = false
+    let has_userpass = false
+    for i in 0..nmethods {
+        let m = buf.view_of()[pos + i]
+        if m == 0 { has_noauth = true }
+        if m == 2 { has_userpass = true }
+    }
+    pos += nmethods
+
+    let need_auth = auth_user.is_some() && auth_pass.is_some()
+    if need_auth {
+        if !has_userpass {
+            let _ = send_all_slice(fd, [SOCKS_VERSION, 255])
+            return
+        }
+        if !send_all_slice(fd, [SOCKS_VERSION, 2]) {
+            return
+        }
+        // RFC 1929 subnegotiation
+        if !recv_exact(fd, mut buf, mut pos, 2) {
+            return
+        }
+        let sub_ver = buf.view_of()[pos]
+        let ulen = buf.view_of()[pos + 1].to_u64()
+        pos += 2
+        if sub_ver != USERPASS_VERSION {
+            let _ = send_all_slice(fd, [USERPASS_VERSION, 1])
+            return
+        }
+        if !recv_exact(fd, mut buf, mut pos, ulen + 1) {
+            return
+        }
+        let u_bytes = buf.view_of()[pos..(pos + ulen)].to_vec()
+        pos += ulen
+        let plen = buf.view_of()[pos].to_u64()
+        pos += 1
+        if !recv_exact(fd, mut buf, mut pos, plen) {
+            return
+        }
+        let p_bytes = buf.view_of()[pos..(pos + plen)].to_vec()
+        pos += plen
+
+        let got_user = std.text.from_utf8(u_bytes) catch { _ => "" }
+        let got_pass = std.text.from_utf8(p_bytes) catch { _ => "" }
+        let exp_user = auth_user ?? ""
+        let exp_pass = auth_pass ?? ""
+        if got_user != exp_user || got_pass != exp_pass {
+            let _ = send_all_slice(fd, [USERPASS_VERSION, 1])
+            return
+        }
+        if !send_all_slice(fd, [USERPASS_VERSION, 0]) {
+            return
+        }
+    } else {
+        if !has_noauth {
+            let _ = send_all_slice(fd, [SOCKS_VERSION, 255])
+            return
+        }
+        if !send_all_slice(fd, [SOCKS_VERSION, 0]) {
+            return
+        }
+    }
+
+    // RFC 1928 Request: VER | CMD | RSV | ATYP | DST.ADDR | DST.PORT
+    if !recv_exact(fd, mut buf, mut pos, 4) {
+        return
+    }
+    let req_ver = buf.view_of()[pos]
+    let cmd = buf.view_of()[pos + 1]
+    let atyp = buf.view_of()[pos + 3]
+    pos += 4
+    if req_ver != SOCKS_VERSION {
+        return
+    }
+
+    let target_ip = std.sys.Ipv4Addr.UNSPECIFIED
+    let target_port: u16 = 0
+    let target_display = ""
+
+    if atyp == 1 {
+        if !recv_exact(fd, mut buf, mut pos, 6) {
+            return
+        }
+        let v = buf.view_of()
+        target_ip = std.sys.Ipv4Addr.from_octets([v[pos], v[pos + 1], v[pos + 2], v[pos + 3]])
+        target_port = (v[pos + 4].to_u16() * 256) + v[pos + 5].to_u16()
+        pos += 6
+        target_display = "${target_ip.text()}:${target_port}"
+    } else if atyp == 3 {
+        if !recv_exact(fd, mut buf, mut pos, 1) {
+            return
+        }
+        let dlen = buf.view_of()[pos].to_u64()
+        pos += 1
+        if !recv_exact(fd, mut buf, mut pos, dlen + 2) {
+            return
+        }
+        let d_bytes = buf.view_of()[pos..(pos + dlen)].to_vec()
+        let v = buf.view_of()
+        target_port = (v[pos + dlen].to_u16() * 256) + v[pos + dlen + 1].to_u16()
+        pos += dlen + 2
+        let domain = std.text.from_utf8(d_bytes) catch { _ => return }
+        target_display = "${domain}:${target_port}"
+        if cmd == 1 {
+            let resolved = proxik.utils.resolve_ipv4(domain)
+            if resolved is .Some(ip) {
+                target_ip = ip
+            } else {
+                let _ = send_socks_reply(fd, 4, std.sys.Ipv4Addr.UNSPECIFIED, 0)
+                return
+            }
+        }
+    } else if atyp == 4 {
+        let _ = send_socks_reply(fd, 8, std.sys.Ipv4Addr.UNSPECIFIED, 0)
+        return
+    } else {
+        let _ = send_socks_reply(fd, 8, std.sys.Ipv4Addr.UNSPECIFIED, 0)
+        return
+    }
+
+    if cmd == 1 {
+        // CONNECT
+        let dst = std.sys.SocketAddr.V4 { ip: target_ip, port: target_port }
+        let .Ok(target_fd) = (try std.sys.Net.connect(dst, .None)) else {
+            let _ = send_socks_reply(fd, 5, std.sys.Ipv4Addr.UNSPECIFIED, 0)
+            return
+        }
+
+        if !send_socks_reply(fd, 0, std.sys.Ipv4Addr.UNSPECIFIED, 0) {
+            std.sys.Net.close_quiet(move target_fd)
+            return
+        }
+
+        let conn_id = proxik.stats.register_conn(tracker, port, "SOCKS5", "client", target_display.clone())
+        let start_ns = std.sys.Clock.now()
+
+        // Forward any extra pipelined bytes already in `buf`
+        if pos < buf.len() {
+            let leftover = buf.view_of()[pos..buf.len()]
+            let _ = send_all_slice(target_fd, leftover)
+            proxik.stats.add_bytes(tracker, conn_id, leftover.len, 0)
+        }
+
+        copy_bidirectional(fd, target_fd, tracker, conn_id)
+        std.sys.Net.close_quiet(move target_fd)
+        let _ = proxik.stats.remove_conn(tracker, conn_id)
+    } else if cmd == 3 {
+        // UDP ASSOCIATE
+        handle_socks5_udp(fd, port, tracker)
+    } else {
+        let _ = send_socks_reply(fd, 7, std.sys.Ipv4Addr.UNSPECIFIED, 0)
+    }
+}
+
+priv fn handle_socks5_udp(
+    tcp_fd: std.os.Fd,
+    port: u16,
+    tracker: view std.sync.Shared<std.sync.Mutex<proxik.stats.TrackerState>>,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } {
+    let .Ok(inbound_fd) = (try std.sys.Net.socket(.V4, .Datagram)) else {
+        let _ = send_socks_reply(tcp_fd, 1, std.sys.Ipv4Addr.UNSPECIFIED, 0)
+        return
+    }
+    let bind_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.UNSPECIFIED, port: 0 }
+    if (try std.sys.Net.bind(inbound_fd, bind_addr)) is .Err(_) {
+        std.sys.Net.close_quiet(move inbound_fd)
+        let _ = send_socks_reply(tcp_fd, 1, std.sys.Ipv4Addr.UNSPECIFIED, 0)
+        return
+    }
+    let udp_port = std.sys.Net.local_port(inbound_fd) catch { _ => 0 }
+
+    let .Ok(outbound_fd) = (try std.sys.Net.socket(.V4, .Datagram)) else {
+        std.sys.Net.close_quiet(move inbound_fd)
+        let _ = send_socks_reply(tcp_fd, 1, std.sys.Ipv4Addr.UNSPECIFIED, 0)
+        return
+    }
+    let _ = try std.sys.Net.bind(outbound_fd, bind_addr)
+
+    // Reply with server's IPv4 (0.0.0.0 if unknown; clients use proxy host IP)
+    if !send_socks_reply(tcp_fd, 0, std.sys.Ipv4Addr.UNSPECIFIED, udp_port) {
+        std.sys.Net.close_quiet(move inbound_fd)
+        std.sys.Net.close_quiet(move outbound_fd)
+        return
+    }
+
+    let _ = try std.sys.Net.set_nonblocking(tcp_fd, true)
+    let _ = try std.sys.Net.set_nonblocking(inbound_fd, true)
+    let _ = try std.sys.Net.set_nonblocking(outbound_fd, true)
+
+    let conn_id = proxik.stats.register_conn(tracker, port, "UDP", "client", "UDP-ASSOC")
+    let poller = std.sys.Poll.open() catch {
+        _ => {
+            let _ = proxik.stats.remove_conn(tracker, conn_id)
+            std.sys.Net.close_quiet(move inbound_fd)
+            std.sys.Net.close_quiet(move outbound_fd)
+            return
+        }
+    }
+
+    let r_int = std.sys.Interest.of(.Readable)
+    let _ = try std.sys.Poll.register_fd(mut poller, tcp_fd.borrow(), std.sys.Token { raw: 1 }, r_int)
+    let _ = try std.sys.Poll.register_fd(mut poller, inbound_fd.borrow(), std.sys.Token { raw: 2 }, r_int)
+    let _ = try std.sys.Poll.register_fd(mut poller, outbound_fd.borrow(), std.sys.Token { raw: 3 }, r_int)
+
+    let events: Vec<std.sys.PollEvent> = Vec.new()
+    let pkt_buf = std.bytes.Bytes.with_capacity(65535)
+    let tcp_buf = std.bytes.Bytes.with_capacity(16)
+    let client_udp: Option<std.sys.SocketAddr> = .None
+    let running = true
+
+    while running {
+        let n_ev = std.sys.Poll.wait(mut poller, mut events, .Some(180_000_000_000)) catch { _ => break }
+        if n_ev == 0 {
+            break
+        }
+        for i in 0..events.len() {
+            let ev = events[i]
+            if ev.token.raw == 1 {
+                // RFC 1928 Section 7: close UDP association immediately when TCP control closes
+                tcp_buf.clear()
+                let r = try std.sys.Net.recv_upto(tcp_fd, mut tcp_buf, 16)
+                if r is .Ok(0) {
+                    running = false
+                    break
+                } else if r is .Err(e) {
+                    if e.kind != .WouldBlock {
+                        running = false
+                        break
+                    }
+                }
+            } else if ev.token.raw == 2 {
+                pkt_buf.clear()
+                let r = try std.sys.Net.recv_from(inbound_fd, mut pkt_buf, 65535)
+                if r is .Ok(info) {
+                    if client_udp.is_none() {
+                        client_udp = .Some(info.addr)
+                    }
+                    let v = pkt_buf.view_of()
+                    if info.len >= 10 && v[0] == 0 && v[1] == 0 && v[2] == 0 {
+                        let atyp = v[3]
+                        if atyp == 1 && info.len >= 10 {
+                            let dst_ip = std.sys.Ipv4Addr.from_octets([v[4], v[5], v[6], v[7]])
+                            let dst_port = (v[8].to_u16() * 256) + v[9].to_u16()
+                            let payload = v[10..info.len]
+                            let dst = std.sys.SocketAddr.V4 { ip: dst_ip, port: dst_port }
+                            let _ = try std.sys.Net.send_to(outbound_fd, dst, payload)
+                            proxik.stats.add_bytes(tracker, conn_id, payload.len, 0)
+                        } else if atyp == 3 && info.len >= 7 {
+                            let dlen = v[4].to_u64()
+                            if info.len >= 7 + dlen {
+                                let d_bytes = v[5..(5 + dlen)].to_vec()
+                                let dst_port = (v[5 + dlen].to_u16() * 256) + v[6 + dlen].to_u16()
+                                let domain = std.text.from_utf8(d_bytes) catch { _ => "" }
+                                if proxik.utils.resolve_ipv4(domain) is .Some(dst_ip) {
+                                    let payload = v[(7 + dlen)..info.len]
+                                    let dst = std.sys.SocketAddr.V4 { ip: dst_ip, port: dst_port }
+                                    let _ = try std.sys.Net.send_to(outbound_fd, dst, payload)
+                                    proxik.stats.add_bytes(tracker, conn_id, payload.len, 0)
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if ev.token.raw == 3 {
+                pkt_buf.clear()
+                let r = try std.sys.Net.recv_from(outbound_fd, mut pkt_buf, 65535)
+                if r is .Ok(info) {
+                    if client_udp is .Some(caddr) {
+                        if info.addr is .V4 { ip: src_ip, port: src_port } {
+                            let reply = std.bytes.Bytes.with_capacity(10 + info.len)
+                            reply.push_byte(0)
+                            reply.push_byte(0)
+                            reply.push_byte(0)
+                            reply.push_byte(1)
+                            let o = src_ip.octets()
+                            reply.push_byte(o[0])
+                            reply.push_byte(o[1])
+                            reply.push_byte(o[2])
+                            reply.push_byte(o[3])
+                            reply.push_u16_be(src_port)
+                            reply.push_bytes(pkt_buf.view_of()[0..info.len])
+                            let _ = try std.sys.Net.send_to(inbound_fd, caddr, reply.view_of())
+                            proxik.stats.add_bytes(tracker, conn_id, 0, info.len)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = try std.sys.Poll.close(mut poller)
+    let _ = proxik.stats.remove_conn(tracker, conn_id)
+    std.sys.Net.close_quiet(move inbound_fd)
+    std.sys.Net.close_quiet(move outbound_fd)
+}
+
+priv fn check_http_auth(header_block: str, auth_user: Option<str>, auth_pass: Option<str>) -> bool {
+    if auth_user.is_none() || auth_pass.is_none() {
+        return true
+    }
+    let expected = "${auth_user ?? ""}:${auth_pass ?? ""}"
+    let lines = header_block.lines()
+    for i in 1..lines.len() {
+        let line = lines[i].trim()
+        let lower = std.text.ascii_lower_str(line)
+        if lower.starts_with("proxy-authorization:") {
+            let val = line[20..line.len()].trim()
+            if val.starts_with("Basic ") {
+                let b64 = val[6..val.len()].trim()
+                let b64_bytes = std.bytes.of_str(b64)
+                let decoded_res = try std.enc.base64_decode_vec(b64_bytes.view_of(), .Standard)
+                if decoded_res is .Ok(raw) {
+                    let creds = std.text.from_utf8(raw) catch { _ => "" }
+                    return creds == expected
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn parse_host_port(authority: str, default_port: u16) -> (str, u16) {
+    if (try authority.find(":")) is .Ok(idx) {
+        let host = authority[0..idx].clone()
+        let port_str = authority[(idx + 1)..authority.len()].clone()
+        let parsed: Option<u64> = try std.num.parse_u64(port_str)
+        let p = if parsed is .Some(v) { v.to_u16() } else { default_port }
+        (host, p)
+    } else {
+        (authority.clone(), default_port)
+    }
+}
+
+priv fn handle_http(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    port: u16,
+    auth_user: Option<str>,
+    auth_pass: Option<str>,
+    tracker: view std.sync.Shared<std.sync.Mutex<proxik.stats.TrackerState>>,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } {
+    // Read until \r\n\r\n
+    let header_end: Option<u64> = .None
+    while header_end.is_none() && buf.len() < 32768 {
+        let cur_str = std.text.from_utf8_slice(buf.view_of()) catch { _ => "" }
+        if (try cur_str.find("\r\n\r\n")) is .Ok(idx) {
+            header_end = .Some(idx + 4)
+            break
+        }
+        let n = std.sys.Net.recv_upto(fd, mut buf, 4096) catch { _ => return }
+        if n == 0 {
+            return
+        }
+    }
+
+    let .Some(hend) = header_end else { return }
+    let header_str = std.text.from_utf8_slice(buf.view_of()[0..hend]) catch { _ => return }
+
+    if !check_http_auth(header_str, auth_user, auth_pass) {
+        let resp = "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"proxik\"\r\nContent-Length: 29\r\nConnection: close\r\n\r\nProxy Authentication Required"
+        let raw = std.bytes.of_str(resp)
+        let _ = send_all_slice(fd, raw.view_of())
+        return
+    }
+
+    let first_line_end = header_str.find("\r\n") catch { _ => return }
+    let req_line = header_str[0..first_line_end].clone()
+    let parts = req_line.split(" ")
+    if parts.len() < 3 {
+        return
+    }
+    let method = parts[0].clone()
+    let uri = parts[1].clone()
+    let version = parts[2].clone()
+
+    if method == "CONNECT" {
+        let (host, dst_port) = parse_host_port(uri, 443)
+        let .Some(dst_ip) = proxik.utils.resolve_ipv4(host) else {
+            let err_resp = std.bytes.of_str("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+            let _ = send_all_slice(fd, err_resp.view_of())
+            return
+        }
+        let dst = std.sys.SocketAddr.V4 { ip: dst_ip, port: dst_port }
+        let .Ok(target_fd) = (try std.sys.Net.connect(dst, .None)) else {
+            let err_resp = std.bytes.of_str("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+            let _ = send_all_slice(fd, err_resp.view_of())
+            return
+        }
+
+        let ok_resp = std.bytes.of_str("HTTP/1.1 200 Connection Established\r\n\r\n")
+        if !send_all_slice(fd, ok_resp.view_of()) {
+            std.sys.Net.close_quiet(move target_fd)
+            return
+        }
+
+        let target_display = "${host}:${dst_port}"
+        let conn_id = proxik.stats.register_conn(tracker, port, "HTTP", "client", target_display.clone())
+        let start_ns = std.sys.Clock.now()
+
+        if hend < buf.len() {
+            let leftover = buf.view_of()[hend..buf.len()]
+            let _ = send_all_slice(target_fd, leftover)
+            proxik.stats.add_bytes(tracker, conn_id, leftover.len, 0)
+        }
+
+        copy_bidirectional(fd, target_fd, tracker, conn_id)
+        std.sys.Net.close_quiet(move target_fd)
+        let _ = proxik.stats.remove_conn(tracker, conn_id)
+    } else {
+        // Plain HTTP proxy request: strip http://host[:port] from absolute-form URI
+        let stripped = if uri.starts_with("http://") {
+            uri[7..uri.len()].clone()
+        } else {
+            uri.clone()
+        }
+        let authority = stripped.clone()
+        let path = "/"
+        if (try stripped.find("/")) is .Ok(slash_idx) {
+            authority = stripped[0..slash_idx].clone()
+            path = stripped[slash_idx..stripped.len()].clone()
+        }
+        let (host, dst_port) = parse_host_port(authority, 80)
+        let .Some(dst_ip) = proxik.utils.resolve_ipv4(host) else {
+            let err_resp = std.bytes.of_str("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+            let _ = send_all_slice(fd, err_resp.view_of())
+            return
+        }
+        let dst = std.sys.SocketAddr.V4 { ip: dst_ip, port: dst_port }
+        let .Ok(target_fd) = (try std.sys.Net.connect(dst, .None)) else {
+            let err_resp = std.bytes.of_str("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+            let _ = send_all_slice(fd, err_resp.view_of())
+            return
+        }
+
+        let target_display = "${host}:${dst_port}"
+        let conn_id = proxik.stats.register_conn(tracker, port, "HTTP", "client", target_display)
+
+        // Rebuild request with origin-form path and strip Proxy-Authorization
+        let out_req = "${method} ${path} ${version}\r\n"
+        let lines = header_str.lines()
+        for i in 1..lines.len() {
+            let l = lines[i].trim()
+            if l.is_empty() {
+                continue
+            }
+            let lower = std.text.ascii_lower_str(l)
+            if lower.starts_with("proxy-authorization:") || lower.starts_with("proxy-connection:") {
+                continue
+            }
+            out_req.push("${l}\r\n")
+        }
+        out_req.push("\r\n")
+        let req_bytes = std.bytes.of_str(out_req)
+        let _ = send_all_slice(target_fd, req_bytes.view_of())
+        proxik.stats.add_bytes(tracker, conn_id, req_bytes.len(), 0)
+
+        if hend < buf.len() {
+            let body_left = buf.view_of()[hend..buf.len()]
+            let _ = send_all_slice(target_fd, body_left)
+            proxik.stats.add_bytes(tracker, conn_id, body_left.len, 0)
+        }
+
+        copy_bidirectional(fd, target_fd, tracker, conn_id)
+        std.sys.Net.close_quiet(move target_fd)
+        let _ = proxik.stats.remove_conn(tracker, conn_id)
+    }
+}
+
+priv fn handle_client(
+    move fd: std.os.Fd,
+    port: u16,
+    username: Option<str>,
+    password: Option<str>,
+    move tracker: std.sync.Shared<std.sync.Mutex<proxik.stats.TrackerState>>,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let r = try std.sys.Net.recv_upto(fd, mut buf, 4096)
+    if r is .Ok(n) {
+        if n > 0 {
+            let first = buf.view_of()[0]
+            if first == SOCKS_VERSION {
+                handle_socks5(fd, mut buf, port, username, password, tracker)
+            } else {
+                handle_http(fd, mut buf, port, username, password, tracker)
+            }
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    std.sync.Shared.release_mutex(move tracker)
+}
+
+pub fn run_listener(
+    port: u16,
+    username: Option<str>,
+    password: Option<str>,
+    move tracker: std.sync.Shared<std.sync.Mutex<proxik.stats.TrackerState>>,
+) needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.UNSPECIFIED, port: port }
+    let .Ok(listener) = (try std.sys.Net.listen(addr, std.sys.ListenOptions {})) else {
+        std.sync.Shared.release_mutex(move tracker)
+        return
+    }
+
+    let ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(256)
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..64 {
+            let t = fork {
+                let tr = tracker.share()
+                loop {
+                    let fd = ch.recv() catch { _ => break }
+                    handle_client(move fd, port, username, password, tr.share())
+                }
+                std.sync.Shared.release_mutex(move tr)
+            }
+            workers.push_linear(move t)
+        }
+
+        loop {
+            match (try std.sys.Net.accept(listener)) {
+                .Ok(client_fd) => {
+                    match ch.try_send(move client_fd) {
+                        .Ok(()) => {}
+                        .Err(.Full { item: fd }) => std.sys.Net.close_quiet(move fd)
+                        .Err(.Closed { item: fd }) => {
+                            std.sys.Net.close_quiet(move fd)
+                            break
+                        }
+                    }
+                }
+                .Err(_) => break
+            }
+        }
+        std.sync.Channel.close(ch)
+        workers.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+
+    std.sync.Channel.close_drain(move ch) { move fd => std.sys.Net.close_quiet(move fd) }
+    std.sys.Net.close_quiet(move listener)
+    std.sync.Shared.release_mutex(move tracker)
+}

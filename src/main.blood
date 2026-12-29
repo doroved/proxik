@@ -1,0 +1,144 @@
+namespace proxik
+
+priv fn print_help() needs { std.sys.Stdio } {
+    proxik.utils.println("Lightweight unified HTTP/HTTPS/SOCKS5 proxy server (Blood edition)")
+    proxik.utils.println("")
+    proxik.utils.println("Usage: proxik <COMMAND>")
+    proxik.utils.println("")
+    proxik.utils.println("Commands:")
+    proxik.utils.println("  add        Add a proxy to configuration (HTTP + SOCKS5 on the same port)")
+    proxik.utils.println("  rm         Remove one or more proxies from configuration")
+    proxik.utils.println("  start      Start proxik systemd service, or enable and start specific port(s)")
+    proxik.utils.println("  restart    Restart proxik systemd service")
+    proxik.utils.println("  stop       Stop proxik systemd service, or disable and stop specific port(s)")
+    proxik.utils.println("  log        Show realtime service logs (journalctl)")
+    proxik.utils.println("  ls         List configured proxies")
+    proxik.utils.println("  top        Interactive monitor of active connections and traffic")
+    proxik.utils.println("  update     Update the application")
+    proxik.utils.println("  uninstall  Uninstall proxik (stop service, remove systemd unit, config, and binary)")
+    proxik.utils.println("")
+    proxik.utils.println("Options:")
+    proxik.utils.println("  -h, --help     Print help")
+    proxik.utils.println("  -V, --version  Print version")
+    proxik.utils.println("")
+    proxik.utils.println("Examples:")
+    proxik.utils.println("  proxik add -p 1080 -a user:pass  Add proxy with auth (HTTP + SOCKS5)")
+    proxik.utils.println("  proxik add -p 8080               Add proxy without auth")
+    proxik.utils.println("  proxik rm 1080                   Remove proxy by port")
+}
+
+priv fn parse_ports(args: Vec<str>, start_idx: u64) -> Vec<u16> {
+    let ports: Vec<u16> = Vec.new()
+    for i in start_idx..args.len() {
+        let parsed: Option<u64> = try std.num.parse_u64(args[i])
+        if parsed is .Some(v) {
+            if v <= 65535 {
+                ports.push(v.to_u16())
+            }
+        }
+    }
+    ports
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() == 0 {
+            print_help()
+            return 0
+        }
+
+        let cmd = args[0].clone()
+        if cmd == "-h" || cmd == "--help" || cmd == "help" {
+            print_help()
+            return 0
+        }
+        if cmd == "-V" || cmd == "--version" {
+            proxik.utils.println("proxik ${proxik.updater.VERSION}")
+            return 0
+        }
+
+        let cfg = proxik.config.load() catch { _ => proxik.config.empty_config() }
+
+        match cmd {
+            "add" => {
+                let port: u16 = 1080
+                let auth: Option<str> = .None
+                let i: u64 = 1
+                while i < args.len() {
+                    let a = args[i]
+                    if (a == "-p" || a == "--port") && i + 1 < args.len() {
+                        let parsed: Option<u64> = try std.num.parse_u64(args[i + 1])
+                        if parsed is .Some(v) {
+                            if v <= 65535 {
+                                port = v.to_u16()
+                            }
+                        }
+                        i += 2
+                    } else if (a == "-a" || a == "--auth") && i + 1 < args.len() {
+                        auth = .Some(args[i + 1].clone())
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                }
+                proxik.commands.add(mut cfg, port, auth)
+            }
+            "rm" => {
+                let all = false
+                let ports: Vec<u16> = Vec.new()
+                for i in 1..args.len() {
+                    if args[i] == "-a" || args[i] == "--all" {
+                        all = true
+                    } else {
+                        let parsed: Option<u64> = try std.num.parse_u64(args[i])
+                        if parsed is .Some(v) {
+                            if v <= 65535 {
+                                ports.push(v.to_u16())
+                            }
+                        }
+                    }
+                }
+                proxik.commands.remove(mut cfg, ports, all)
+            }
+            "start" => {
+                let ports = parse_ports(args, 1)
+                proxik.commands.start(mut cfg, ports)
+            }
+            "stop" => {
+                let ports = parse_ports(args, 1)
+                proxik.commands.stop(mut cfg, ports)
+            }
+            "restart" => {
+                if cfg.proxies.len() == 0 {
+                    proxik.utils.println("No proxies configured in ~/.proxik/config.toml")
+                } else if !proxik.config.has_enabled_proxies(cfg) {
+                    proxik.utils.println("All configured proxies are disabled. Use 'proxik start <PORT>' to enable one.")
+                } else {
+                    let _ = proxik.systemd.restart()
+                }
+            }
+            "log" => proxik.systemd.show_logs()
+            "ls" => proxik.commands.list(cfg)
+            "top" => proxik.tui.run()
+            "serve" => proxik.commands.serve(cfg)
+            "update" => {
+                let _ = proxik.updater.update()
+            }
+            "uninstall" => {
+                let yes = false
+                for i in 1..args.len() {
+                    if args[i] == "-y" || args[i] == "--yes" {
+                        yes = true
+                    }
+                }
+                proxik.commands.uninstall(yes)
+            }
+            _ => {
+                std.sys.Stdio.eprintln("Unknown command: ${cmd}. Run 'proxik --help' for usage.")
+                return 1
+            }
+        }
+        0
+    }
+}

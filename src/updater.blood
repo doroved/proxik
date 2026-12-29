@@ -1,0 +1,140 @@
+namespace proxik.updater
+
+pub const VERSION: str = "2.0.6"
+pub const PKG_NAME: str = "proxik"
+
+@derive(std.Json)
+priv struct ReleaseAsset {
+    name: str,
+    url: str,
+}
+
+@derive(std.Json)
+priv struct ReleaseInfo {
+    tag_name: str,
+    assets: Vec<ReleaseAsset>,
+}
+
+priv fn parse_semver(v: str) -> (u64, u64, u64) {
+    let parts = v.split(".")
+    let a: u64 = if parts.len() > 0 { std.num.parse_u64(parts[0]) ?? 0 } else { 0 }
+    let b: u64 = if parts.len() > 1 { std.num.parse_u64(parts[1]) ?? 0 } else { 0 }
+    let c: u64 = if parts.len() > 2 { std.num.parse_u64(parts[2]) ?? 0 } else { 0 }
+    (a, b, c)
+}
+
+pub fn is_newer(latest: str, current: str) -> bool {
+    let (la, lb, lc) = parse_semver(latest)
+    let (ca, cb, cc) = parse_semver(current)
+    if la != ca { return la > ca }
+    if lb != cb { return lb > cb }
+    lc > cc
+}
+
+pub fn update() -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !proxik.utils.require_root() {
+        return false
+    }
+
+    proxik.utils.println("Checking for updates (current version: v${VERSION})...")
+    let ua = "User-Agent: ${PKG_NAME}-updater"
+    let url = "https://api.github.com/repos/doroved/proxik/releases/latest"
+
+    let out = proxik.utils.cmd_capture("curl", ["-fsSL", "-H", ua.clone(), url]) catch {
+        _ => {
+            std.sys.Stdio.eprintln("Failed to execute curl")
+            return false
+        }
+    }
+    if !proxik.utils.is_exit_ok(out.status) {
+        std.sys.Stdio.eprintln("Failed to get latest release: ${out.stderr.trim()}")
+        return false
+    }
+
+    let release = std.json.decode<ReleaseInfo>(out.stdout) catch {
+        _ => {
+            std.sys.Stdio.eprintln("Failed to parse GitHub release JSON")
+            return false
+        }
+    }
+
+    let latest_tag = if release.tag_name.starts_with("v") {
+        release.tag_name[1..release.tag_name.len()].clone()
+    } else {
+        release.tag_name.clone()
+    }
+
+    if !is_newer(latest_tag, VERSION) {
+        proxik.utils.println("You are already using the latest version (v${VERSION}).")
+        return true
+    }
+
+    proxik.utils.println("New version found: v${latest_tag}. Downloading...")
+
+    let arch_out = proxik.utils.cmd_capture("uname", ["-m"]) catch { _ => return false }
+    let arch = arch_out.stdout.trim()
+    let target = match arch {
+        "x86_64" => "x86_64-unknown-linux-musl"
+        "aarch64" | "arm64" => "aarch64-unknown-linux-musl"
+        _ => {
+            std.sys.Stdio.eprintln("Unsupported architecture: ${arch}")
+            return false
+        }
+    }
+
+    let expected_name = "${PKG_NAME}-${latest_tag}-${target}.tar.gz"
+    let asset_url = ""
+    for i in 0..release.assets.len() {
+        if release.assets[i].name == expected_name {
+            asset_url = release.assets[i].url.clone()
+            break
+        }
+    }
+    if asset_url.is_empty() {
+        std.sys.Stdio.eprintln("Could not find ${expected_name} in the latest release")
+        return false
+    }
+
+    let temp_dir = "/tmp/${PKG_NAME}_update_dir"
+    let archive_path = "/tmp/${PKG_NAME}_update.tar.gz"
+    let _ = proxik.utils.cmd_quiet_ok("rm", ["-rf", temp_dir.clone(), archive_path.clone()])
+    let _ = try std.sys.Fs.make_dir_all(temp_dir)
+
+    let dl = proxik.utils.cmd_capture("curl", [
+        "-fsSL",
+        "-H", ua.clone(),
+        "-H", "Accept: application/octet-stream",
+        "-o", archive_path.clone(),
+        asset_url.clone(),
+    ]) catch { _ => return false }
+    if !proxik.utils.is_exit_ok(dl.status) {
+        std.sys.Stdio.eprintln("Download failed: ${dl.stderr.trim()}")
+        return false
+    }
+
+    proxik.utils.println("Unpacking...")
+    let tar_out = proxik.utils.cmd_capture("tar", ["-xzf", archive_path.clone(), "--no-same-owner", "-C", temp_dir.clone()]) catch { _ => return false }
+    if !proxik.utils.is_exit_ok(tar_out.status) {
+        std.sys.Stdio.eprintln("Tar extraction failed: ${tar_out.stderr.trim()}")
+        return false
+    }
+
+    let new_bin = "${temp_dir}/${PKG_NAME}"
+    let target_path = "/usr/local/bin/${PKG_NAME}"
+    let was_active = proxik.systemd.is_active()
+    if was_active {
+        let _ = proxik.systemd.stop()
+    }
+
+    proxik.utils.println("Installing new binary to ${target_path}...")
+    let _ = proxik.utils.cmd_quiet_ok("mv", ["-f", new_bin, target_path.clone()])
+    let _ = proxik.utils.cmd_quiet_ok("chmod", ["755", target_path.clone()])
+
+    if was_active {
+        let _ = proxik.systemd.start()
+    }
+
+    let _ = proxik.utils.cmd_quiet_ok("rm", ["-rf", temp_dir.clone(), archive_path.clone()])
+    proxik.utils.println("Successfully updated to v${latest_tag}!")
+    true
+}

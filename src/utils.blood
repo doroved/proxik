@@ -1,0 +1,232 @@
+namespace proxik.utils
+
+pub fn cmd_capture(program: str, args: [str]) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let v: Vec<str> = Vec.new()
+    for i in 0..args.len() {
+        v.push(args[i].clone())
+    }
+    let c = std.sys.Command {
+        program: program.clone(),
+        args: move v,
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0,
+    }
+    std.sys.Process.run_status(c)?
+}
+
+pub fn cmd_quiet_ok(program: str, args: [str]) -> bool needs { std.sys.Process } {
+    let v: Vec<str> = Vec.new()
+    for i in 0..args.len() {
+        v.push(args[i].clone())
+    }
+    let c = std.sys.Command {
+        program: program.clone(),
+        args: move v,
+        cwd: "",
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 0,
+    }
+    let out = std.sys.Process.run_status(c) catch { _ => return false }
+    out.status is .Code { code: 0 }
+}
+
+pub fn cmd_inherit(program: str, args: [str]) -> bool needs { std.sys.Process } {
+    let v: Vec<str> = Vec.new()
+    for i in 0..args.len() {
+        v.push(args[i].clone())
+    }
+    let c = std.sys.Command {
+        program: program.clone(),
+        args: move v,
+        cwd: "",
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        timeout_ns: 0,
+    }
+    let out = std.sys.Process.run_status(c) catch { _ => return false }
+    out.status is .Code { code: 0 }
+}
+
+pub fn is_exit_ok(exit: std.sys.Exit) -> bool {
+    exit is .Code { code: 0 }
+}
+
+pub fn format_bytes(bytes: u64) -> str {
+    let kib: u64 = 1024
+    let mib: u64 = 1024 * 1024
+    let gib: u64 = 1024 * 1024 * 1024
+    if bytes >= gib {
+        let whole = bytes / gib
+        let frac = ((bytes % gib) * 100) / gib
+        "${whole}.${pad2(frac)} GiB"
+    } else if bytes >= mib {
+        let whole = bytes / mib
+        let frac = ((bytes % mib) * 100) / mib
+        "${whole}.${pad2(frac)} MiB"
+    } else if bytes >= kib {
+        let whole = bytes / kib
+        let frac = ((bytes % kib) * 100) / kib
+        "${whole}.${pad2(frac)} KiB"
+    } else {
+        "${bytes} B"
+    }
+}
+
+pub fn pad2(v: u64) -> str {
+    if v < 10 {
+        "0${v}"
+    } else {
+        "${v}"
+    }
+}
+
+pub fn format_duration(ms: u64) -> str {
+    let total_secs = ms / 1000
+    let hours = total_secs / 3600
+    let mins = (total_secs % 3600) / 60
+    let secs = total_secs % 60
+    if hours > 0 {
+        "${hours}h ${pad2(mins)}m"
+    } else if mins > 0 {
+        "${mins}m ${pad2(secs)}s"
+    } else {
+        "${secs}s"
+    }
+}
+
+pub fn is_public_ipv4(ip: std.sys.Ipv4Addr) -> bool {
+    let o = ip.octets()
+    let a = o[0]
+    let b = o[1]
+    // 0.0.0.0/8, 10.0.0.0/8, 127.0.0.0/8
+    if a == 0 || a == 10 || a == 127 {
+        return false
+    }
+    // 169.254.0.0/16 (link-local)
+    if a == 169 && b == 254 {
+        return false
+    }
+    // 172.16.0.0/12
+    if a == 172 && b >= 16 && b <= 31 {
+        return false
+    }
+    // 192.168.0.0/16
+    if a == 192 && b == 168 {
+        return false
+    }
+    // 255.255.255.255
+    if a == 255 {
+        return false
+    }
+    true
+}
+
+pub fn resolve_ipv4(host: str) -> Option<std.sys.Ipv4Addr> needs { std.sys.Dns } {
+    if (try std.sys.Ipv4Addr.parse(host)) is .Ok(ip) {
+        return .Some(ip)
+    }
+    let addrs = std.sys.Dns.resolve(host) catch { _ => return .None }
+    for i in 0..addrs.len() {
+        let s = addrs[i]
+        if (try std.sys.Ipv4Addr.parse(s)) is .Ok(ip) {
+            return .Some(ip)
+        }
+    }
+    .None
+}
+
+pub fn detect_public_ip() -> str needs { std.sys.Net, std.sys.Process } {
+    let locals = std.sys.Net.local_addrs() catch { _ => Vec.new() }
+    let fallback_local: Option<str> = .None
+    for i in 0..locals.len() {
+        let ip = locals[i]
+        if is_public_ipv4(ip) {
+            return ip.text()
+        }
+        let o = ip.octets()
+        if o[0] != 127 && o[0] != 0 && fallback_local.is_none() {
+            fallback_local = .Some(ip.text())
+        }
+    }
+
+    let services = [
+        "https://api4.ipify.org",
+        "https://ipv4.icanhazip.com",
+        "https://4.ident.me",
+        "https://ifconfig.me/ip",
+    ]
+    for i in 0..services.len() {
+        let svc = services[i].clone()
+        let args = ["-4", "-fsSL", "--max-time", "5", move svc]
+        let res = cmd_capture("curl", args) catch { _ => continue }
+        if is_exit_ok(res.status) {
+            let trimmed = res.stdout.trim()
+            if (try std.sys.Ipv4Addr.parse(trimmed)) is .Ok(ip) {
+                return ip.text()
+            }
+        }
+    }
+
+    fallback_local ?? "0.0.0.0"
+}
+
+pub fn check_process_name_on_port(port: u16, process_name: str) -> bool needs { std.sys.Process } {
+    let lsof_args = ["-nP", "-iTCP:${port}", "-sTCP:LISTEN"]
+    if (try cmd_capture("lsof", lsof_args)) is .Ok(out) {
+        let lines = out.stdout.lines()
+        for i in 1..lines.len() {
+            if lines[i].starts_with(process_name) {
+                return true
+            }
+        }
+    }
+
+    let ss_args = ["-lptn", "sport = :${port}"]
+    if (try cmd_capture("ss", ss_args)) is .Ok(out) {
+        if out.stdout.contains(process_name) {
+            return true
+        }
+    }
+
+    false
+}
+
+pub fn require_root() -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let res = cmd_capture("id", ["-u"]) catch { _ => return true }
+    if res.stdout.trim() != "0" {
+        std.sys.Stdio.eprintln("Error: This command must be run as root. Please run with sudo.")
+        return false
+    }
+    true
+}
+
+pub fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    let len = out.len()
+    if len < width {
+        for _ in 0..(width - len) {
+            out.push(" ")
+        }
+    }
+    out
+}
+
+pub fn repeat_str(s: str, count: u64) -> str {
+    let out = ""
+    for _ in 0..count {
+        out.push(s)
+    }
+    out
+}
+
+pub fn println(s: str) needs { std.sys.Stdio } {
+    let line = "${s}\n"
+    let _ = try std.sys.Stdio.write_out(line)
+}
+
+pub fn print(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(s)
+}

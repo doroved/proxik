@@ -1,0 +1,288 @@
+namespace proxik.commands
+
+priv fn parse_auth(auth: Option<str>) -> Option<(Option<str>, Option<str>)> {
+    if auth is .Some(a) {
+        if (try a.find(":")) is .Ok(idx) {
+            let u = a[0..idx].clone()
+            let p = a[(idx + 1)..a.len()].clone()
+            .Some((.Some(u), .Some(p)))
+        } else {
+            .None
+        }
+    } else {
+        .Some((.None, .None))
+    }
+}
+
+pub fn add(mut cfg: proxik.config.Config, port: u16, auth: Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let parsed = parse_auth(auth)
+    let .Some((username, password)) = parsed else {
+        proxik.utils.println("Invalid auth format. Use user:pass")
+        return
+    }
+    let u_disp = (username ?? "-").clone()
+    let p_disp = (password ?? "-").clone()
+    let proxy = proxik.config.ProxyConfig {
+        port: port,
+        username: move username,
+        password: move password,
+        enabled: true,
+    }
+
+    let old = proxik.config.add_proxy(mut cfg, move proxy)
+    if old is .Some(o) {
+        let ou = o.username ?? "-"
+        let op = o.password ?? "-"
+        proxik.utils.println("Proxy on port ${port} overwritten: (User: ${ou}, Pass: ${op}) -> (User: ${u_disp}, Pass: ${p_disp})")
+    } else {
+        proxik.utils.println("Proxy on port ${port} added to config (HTTP + SOCKS5).")
+    }
+
+    let _ = try proxik.config.save(cfg)
+    if proxik.systemd.is_active() {
+        proxik.utils.println("Proxik service is running. Restarting to apply changes...")
+        let _ = proxik.systemd.restart()
+    }
+}
+
+pub fn remove(mut cfg: proxik.config.Config, ports: Vec<u16>, all: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if all {
+        if cfg.proxies.len() == 0 {
+            proxik.utils.println("No proxies found in config.")
+            return
+        }
+        cfg.proxies.clear()
+        let _ = try proxik.config.save(cfg)
+        proxik.utils.println("All proxies removed from config.")
+        if proxik.systemd.is_active() {
+            proxik.utils.println("Proxik service is running. Stopping service...")
+            let _ = proxik.systemd.stop()
+        }
+        return
+    }
+
+    let removed_any = false
+    for i in 0..ports.len() {
+        let p = ports[i]
+        if proxik.config.remove_proxy(mut cfg, p).is_some() {
+            proxik.utils.println("Proxy on port ${p} removed from config.")
+            removed_any = true
+        } else {
+            proxik.utils.println("No proxy found on port ${p} in config.")
+        }
+    }
+
+    if removed_any {
+        let _ = try proxik.config.save(cfg)
+        if proxik.systemd.is_active() {
+            if !proxik.config.has_enabled_proxies(cfg) {
+                proxik.utils.println("No enabled proxies left. Stopping service...")
+                let _ = proxik.systemd.stop()
+            } else {
+                proxik.utils.println("Proxik service is running. Restarting to apply changes...")
+                let _ = proxik.systemd.restart()
+            }
+        }
+    }
+}
+
+pub fn start(mut cfg: proxik.config.Config, ports: Vec<u16>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if ports.len() == 0 {
+        if cfg.proxies.len() == 0 {
+            proxik.utils.println("No proxies configured. Use 'proxik add' to add one.")
+            return
+        }
+        if !proxik.config.has_enabled_proxies(cfg) {
+            proxik.utils.println("All configured proxies are disabled. Use 'proxik start <PORT>' to enable one.")
+            return
+        }
+        let _ = proxik.systemd.start()
+        return
+    }
+
+    let found_any = false
+    let changed_any = false
+    for i in 0..ports.len() {
+        let p = ports[i]
+        let res = proxik.config.set_enabled(mut cfg, p, true)
+        if res is .Some(changed) {
+            found_any = true
+            if changed {
+                proxik.utils.println("Proxy on port ${p} enabled.")
+                changed_any = true
+            } else {
+                proxik.utils.println("Proxy on port ${p} is already enabled.")
+            }
+        } else {
+            proxik.utils.println("No proxy found on port ${p} in config.")
+        }
+    }
+
+    if changed_any {
+        let _ = try proxik.config.save(cfg)
+    }
+
+    if found_any {
+        if proxik.systemd.is_active() {
+            if changed_any {
+                proxik.utils.println("Proxik service is running. Restarting to apply changes...")
+                let _ = proxik.systemd.restart()
+            }
+        } else {
+            let _ = proxik.systemd.start()
+        }
+    }
+}
+
+pub fn stop(mut cfg: proxik.config.Config, ports: Vec<u16>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if ports.len() == 0 {
+        let _ = proxik.systemd.stop()
+        return
+    }
+
+    let changed_any = false
+    for i in 0..ports.len() {
+        let p = ports[i]
+        let res = proxik.config.set_enabled(mut cfg, p, false)
+        if res is .Some(changed) {
+            if changed {
+                proxik.utils.println("Proxy on port ${p} disabled.")
+                changed_any = true
+            } else {
+                proxik.utils.println("Proxy on port ${p} is already disabled.")
+            }
+        } else {
+            proxik.utils.println("No proxy found on port ${p} in config.")
+        }
+    }
+
+    if changed_any {
+        let _ = try proxik.config.save(cfg)
+        if proxik.systemd.is_active() {
+            if !proxik.config.has_enabled_proxies(cfg) {
+                proxik.utils.println("No enabled proxies left. Stopping service...")
+                let _ = proxik.systemd.stop()
+            } else {
+                proxik.utils.println("Proxik service is running. Restarting to apply changes...")
+                let _ = proxik.systemd.restart()
+            }
+        }
+    }
+}
+
+pub fn list(cfg: proxik.config.Config) needs { std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    if cfg.proxies.len() == 0 {
+        proxik.utils.println("No proxies configured in ~/.proxik/config.toml")
+        return
+    }
+
+    let public_ip = proxik.utils.detect_public_ip()
+    let w_bind: u64 = 15
+    let w_status: u64 = 10
+    let w_user: u64 = 10
+    let w_pass: u64 = 14
+
+    proxik.utils.println("${proxik.utils.pad_right("BIND", w_bind)} ${proxik.utils.pad_right("STATUS", w_status)} ${proxik.utils.pad_right("USER", w_user)} ${proxik.utils.pad_right("PASS", w_pass)} URLS (HTTP / SOCKS5)")
+    proxik.utils.println("${proxik.utils.repeat_str("-", w_bind)} ${proxik.utils.repeat_str("-", w_status)} ${proxik.utils.repeat_str("-", w_user)} ${proxik.utils.repeat_str("-", w_pass)} ${proxik.utils.repeat_str("-", 50)}")
+
+    for i in 0..cfg.proxies.len() {
+        let p = cfg.proxies[i]
+        let bind = "0.0.0.0:${p.port}"
+        let running = p.enabled && proxik.utils.check_process_name_on_port(p.port, "proxik")
+        let status_s = if !p.enabled {
+            "\x1b[33m${proxik.utils.pad_right("DISABLED", w_status)}\x1b[0m"
+        } else if running {
+            "\x1b[32m${proxik.utils.pad_right("RUNNING", w_status)}\x1b[0m"
+        } else {
+            "\x1b[31m${proxik.utils.pad_right("STOPPED", w_status)}\x1b[0m"
+        }
+
+        let user_s = p.username ?? "-"
+        let pass_s = p.password ?? "-"
+        let http_url = if p.username is .Some(u) {
+            if p.password is .Some(pw) {
+                "http://${u}:${pw}@${public_ip}:${p.port}"
+            } else {
+                "http://${public_ip}:${p.port}"
+            }
+        } else {
+            "http://${public_ip}:${p.port}"
+        }
+        let socks_url = if p.username is .Some(u) {
+            if p.password is .Some(pw) {
+                "socks5h://${u}:${pw}@${public_ip}:${p.port}"
+            } else {
+                "socks5h://${public_ip}:${p.port}"
+            }
+        } else {
+            "socks5h://${public_ip}:${p.port}"
+        }
+
+        proxik.utils.println("${proxik.utils.pad_right(bind, w_bind)} ${status_s} ${proxik.utils.pad_right(user_s, w_user)} ${proxik.utils.pad_right(pass_s, w_pass)} \x1b[34m${http_url}\x1b[0m | \x1b[36m${socks_url}\x1b[0m")
+    }
+}
+
+pub fn serve(cfg: proxik.config.Config) needs { std.tasks.Tasks, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    if !proxik.config.has_enabled_proxies(cfg) {
+        proxik.utils.println("No enabled proxies configured in ~/.proxik/config.toml")
+        return
+    }
+
+    std.sys.Process.ignore_sigpipe()
+    let tracker = proxik.stats.new_tracker()
+    let sock_path = proxik.config.get_socket_path()
+
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+
+        for i in 0..cfg.proxies.len() {
+            let p = cfg.proxies[i]
+            if !p.enabled {
+                continue
+            }
+            let port = p.port
+            proxik.utils.println("[INBOUND:${port}] listening on 0.0.0.0:${port} (HTTP + SOCKS5)")
+            let t = fork {
+                let u_opt: Option<str> = if cfg.proxies[i].username is .Some(u) { .Some(u.clone()) } else { .None }
+                let p_opt: Option<str> = if cfg.proxies[i].password is .Some(pw) { .Some(pw.clone()) } else { .None }
+                proxik.inbound.run_listener(port, u_opt, p_opt, tracker.share())
+            }
+            tasks.push_linear(move t)
+        }
+
+        // Run Unix-socket IPC server on main thread (std.sys.Unix is non-shareable)
+        proxik.stats.run_ipc_server(sock_path.clone(), tracker.share())
+
+        tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+
+    std.sync.Shared.release_mutex(move tracker)
+    let _ = proxik.utils.cmd_quiet_ok("rm", ["-f", sock_path])
+}
+
+pub fn uninstall(yes: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !proxik.utils.require_root() {
+        return
+    }
+    if !yes {
+        proxik.utils.print("This will stop proxik, remove the systemd service, config (~/.proxik), and binary. Continue? [y/N]: ")
+        let buf = std.bytes.Bytes.with_capacity(32)
+        let _ = try std.sys.Stdio.read_in(mut buf)
+        let ans = std.text.ascii_lower_str((std.text.from_utf8_slice(buf.view_of()) catch { _ => "" }).trim())
+        if ans != "y" && ans != "yes" {
+            proxik.utils.println("Uninstall cancelled.")
+            return
+        }
+    }
+
+    let _ = proxik.systemd.remove_service()
+    let base_dir = proxik.config.get_base_dir()
+    if std.sys.Fs.exists(base_dir) ?? false {
+        let _ = proxik.utils.cmd_quiet_ok("rm", ["-rf", base_dir.clone()])
+        proxik.utils.println("Removed config directory: ${base_dir}")
+    }
+
+    let self_bin = std.sys.Process.self_path() catch { _ => "/usr/local/bin/proxik" }
+    let _ = proxik.utils.cmd_quiet_ok("rm", ["-f", self_bin.clone(), "/usr/local/bin/proxik"])
+    proxik.utils.println("Proxik has been completely uninstalled.")
+}
