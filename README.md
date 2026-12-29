@@ -38,6 +38,11 @@ make build
 # Release build optimized for size (--opt z --lto full) -> ./proxik (~478 KB)
 make build-small
 
+# Cross-compile static Linux x86_64 musl binary from macOS -> ./proxik-linux (~887 KB)
+# Requires: brew install FiloSottile/musl-cross/musl-cross
+make build-linux
+make build-linux-small
+
 # Typecheck / lint / clean
 make check
 make lint
@@ -56,8 +61,9 @@ blood build --release --opt 3 --lto full -o ./proxik
 # Release build (smallest binary)
 blood build --release --opt z --lto full -o ./proxik
 
-# Cross-compile for Linux
-blood build --release --opt 3 --lto full --target x86_64-unknown-linux-gnu -o ./proxik
+# Cross-compile for Linux (requires a Linux musl/glibc sysroot; on macOS use `make build-linux`)
+BLOOD_MUSL_SYSROOT=<sysroot> BLOOD_CC=<x86_64-unknown-linux-musl-clang> \
+  blood build --release --opt 3 --lto full --target x86_64-unknown-linux-musl -o ./proxik-linux
 ```
 
 > Release builds are stripped automatically by Blood (pass `--symbols` only if you want to keep debug symbols).
@@ -151,6 +157,13 @@ BIND            STATUS     USER       PASS           URLS (HTTP / SOCKS5)
 --------------- ---------- ---------- -------------- --------------------------------------------------
 0.0.0.0:1080    RUNNING    admin      hello          http://admin:hello@92.123.135.139:1080 | socks5h://admin:hello@92.123.135.139:1080
 0.0.0.0:8080    DISABLED   -          -              http://92.123.135.139:8080 | socks5h://92.123.135.139:8080
+0.0.0.0:9090    STOPPED    -          -              http://92.123.135.139:9090 | socks5h://92.123.135.139:9090
+```
+
+### Self-Update
+
+```bash
+proxik update
 ```
 
 ### Uninstall
@@ -160,6 +173,23 @@ proxik uninstall
 # or skip confirmation prompt:
 proxik uninstall --yes
 ```
+
+### Command Overview
+
+- `add`: Add a unified HTTP + SOCKS5 proxy to configuration.
+  - `-p, --port <PORT>`: Listen port (default: `1080`).
+  - `-a, --auth <user:pass>`: Optional credentials for authentication.
+- `rm <PORT>...`: Remove one or more proxies from configuration.
+  - `-a, --all`: Remove all proxies from configuration.
+- `start [PORT...]`: Start `proxik` systemd service (installs unit file if missing), or enable and start specific port(s).
+- `stop [PORT...]`: Stop `proxik` systemd service, or disable and stop specific port(s).
+- `restart`: Restart `proxik` systemd service.
+- `log`: Stream realtime logs via `journalctl`.
+- `ls`: Show all configured proxies and their status.
+- `top`: Interactive monitor of active connections and traffic.
+- `update`: Update the application from GitHub.
+- `uninstall`: Completely remove proxik (service, config, and binary).
+  - `-y, --yes`: Skip confirmation prompt.
 
 ## Configuration
 

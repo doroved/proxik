@@ -1,5 +1,6 @@
 /target
 /proxik
+/proxik-linux
 .DS_Store
 .wrangler/
 
