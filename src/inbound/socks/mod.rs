@@ -141,15 +141,26 @@ async fn handle_request(
             let mut counted_target = guard.wrap_stream(target);
 
             let start = Instant::now();
-            let (tx, rx) = tokio::io::copy_bidirectional(stream, &mut counted_target).await?;
+            match tokio::io::copy_bidirectional(stream, &mut counted_target).await {
+                Ok(_) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::BrokenPipe
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::NotConnected
+                    ) => {}
+                Err(e) => return Err(e),
+            }
 
             tracing::info!(
                 "[SOCKS5:{}] {} → {} | Sent: {}, Received: {} | Duration: {}",
                 port,
                 peer_addr,
                 target_display,
-                format_bytes(tx),
-                format_bytes(rx),
+                format_bytes(guard.tx()),
+                format_bytes(guard.rx()),
                 format!("{:.2?}", start.elapsed())
             );
         }

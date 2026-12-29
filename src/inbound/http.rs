@@ -139,15 +139,25 @@ async fn tunnel(
     let guard = tracker.register(proxy_port, "HTTP", client_addr.to_string(), addr.clone());
     let mut counted_server = guard.wrap_stream(server);
     let start = std::time::Instant::now();
-    let (tx, rx) =
-        tokio::io::copy_bidirectional(&mut TokioIo::new(upgraded), &mut counted_server).await?;
+    match tokio::io::copy_bidirectional(&mut TokioIo::new(upgraded), &mut counted_server).await {
+        Ok(_) => {}
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::NotConnected
+            ) => {}
+        Err(e) => return Err(e.into()),
+    }
     tracing::info!(
         "[HTTP:{}] {} → {} | Sent: {}, Received: {} | Duration: {}",
         proxy_port,
         client_addr,
         addr,
-        format_bytes(tx),
-        format_bytes(rx),
+        format_bytes(guard.tx()),
+        format_bytes(guard.rx()),
         format!("{:.2?}", start.elapsed())
     );
     Ok(())
