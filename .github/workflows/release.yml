@@ -21,6 +21,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -51,10 +53,32 @@ jobs:
           tar -czvf ../proxik-${{ env.VERSION }}-${{ matrix.target }}.tar.gz proxik
           cd ..
 
+      - name: Generate changelog
+        id: changelog
+        run: |
+          PREV_TAG=$(git describe --tags --abbrev=0 "${GITHUB_REF_NAME}^" 2>/dev/null || true)
+          if [ -n "$PREV_TAG" ]; then
+            LOG=$(git log --no-merges --pretty=format:"- %s (%h)" "${PREV_TAG}..${GITHUB_REF_NAME}")
+            COMPARE="https://github.com/${GITHUB_REPOSITORY}/compare/${PREV_TAG}...${GITHUB_REF_NAME}"
+          else
+            LOG=$(git log --no-merges --pretty=format:"- %s (%h)")
+            COMPARE=""
+          fi
+          {
+            echo "body<<EOF"
+            echo "## Changes"
+            echo "$LOG"
+            if [ -n "$COMPARE" ]; then
+              echo ""
+              echo "**Full Changelog**: $COMPARE"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Upload to Release
         uses: softprops/action-gh-release@v2
         with:
           files: proxik-${{ env.VERSION }}-${{ matrix.target }}.tar.gz
-          generate_release_notes: true
+          body: ${{ steps.changelog.outputs.body }}
           draft: false
           prerelease: false
