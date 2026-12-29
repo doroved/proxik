@@ -10,12 +10,12 @@ use crossterm::terminal::{
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Direction, Layout, Margin};
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Margin};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, Borders, Cell, Paragraph, Row, Scrollbar, ScrollbarOrientation, ScrollbarState, Table,
-    TableState,
+    Block, BorderType, Borders, Cell, Padding, Paragraph, Row, Scrollbar, ScrollbarOrientation,
+    ScrollbarState, Table, TableState,
 };
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -292,21 +292,13 @@ pub async fn run() -> Result<()> {
                 Span::raw(" │ "),
                 Span::styled("Sent: ", Style::default().fg(Color::DarkGray)),
                 Span::styled(
-                    format!(
-                        "{} ({})",
-                        format_bytes(total_tx),
-                        format_speed(total_tx_speed)
-                    ),
+                    format_traffic(total_tx, total_tx_speed),
                     Style::default().fg(Color::Yellow),
                 ),
                 Span::raw(" │ "),
                 Span::styled("Recv: ", Style::default().fg(Color::DarkGray)),
                 Span::styled(
-                    format!(
-                        "{} ({})",
-                        format_bytes(total_rx),
-                        format_speed(total_rx_speed)
-                    ),
+                    format_traffic(total_rx, total_rx_speed),
                     Style::default().fg(Color::Green),
                 ),
                 Span::raw(" │ "),
@@ -317,11 +309,15 @@ pub async fn run() -> Result<()> {
                 ),
             ]);
 
-            let header = Paragraph::new(header_line).block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::DarkGray)),
-            );
+            let header = Paragraph::new(header_line)
+                .alignment(Alignment::Center)
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_type(BorderType::Rounded)
+                        .padding(Padding::horizontal(1))
+                        .border_style(Style::default().fg(Color::DarkGray)),
+                );
             f.render_widget(header, chunks[0]);
 
             // Main connections table
@@ -337,6 +333,7 @@ pub async fn run() -> Result<()> {
                     Block::default()
                         .title(" Active Connections ")
                         .borders(Borders::ALL)
+                        .border_type(BorderType::Rounded)
                         .border_style(Style::default().fg(Color::Cyan)),
                 );
                 f.render_widget(msg, table_area);
@@ -373,18 +370,10 @@ pub async fn run() -> Result<()> {
                         Cell::from(r.target.clone()),
                         Cell::from(format_duration(r.duration_ms))
                             .style(Style::default().fg(Color::DarkGray)),
-                        Cell::from(format!(
-                            "{} ({})",
-                            format_bytes(r.tx_bytes),
-                            format_speed(r.tx_speed)
-                        ))
-                        .style(Style::default().fg(Color::Yellow)),
-                        Cell::from(format!(
-                            "{} ({})",
-                            format_bytes(r.rx_bytes),
-                            format_speed(r.rx_speed)
-                        ))
-                        .style(Style::default().fg(Color::Green)),
+                        Cell::from(format_traffic(r.tx_bytes, r.tx_speed))
+                            .style(Style::default().fg(Color::Yellow)),
+                        Cell::from(format_traffic(r.rx_bytes, r.rx_speed))
+                            .style(Style::default().fg(Color::Green)),
                     ])
                 });
 
@@ -411,6 +400,7 @@ pub async fn run() -> Result<()> {
                         Block::default()
                             .title(title)
                             .borders(Borders::ALL)
+                            .border_type(BorderType::Rounded)
                             .border_style(Style::default().fg(Color::Cyan)),
                     )
                     .row_highlight_style(
@@ -558,8 +548,12 @@ fn sort_rows(rows: &mut [ConnectionRow], sort_by: SortBy, desc: bool) {
     });
 }
 
-fn format_speed(bytes_per_sec: u64) -> String {
-    format!("{}/s", format_bytes(bytes_per_sec))
+fn format_traffic(bytes: u64, speed: u64) -> String {
+    if speed == 0 {
+        format_bytes(bytes)
+    } else {
+        format!("{} ({}/s)", format_bytes(bytes), format_bytes(speed))
+    }
 }
 
 fn format_duration(ms: u64) -> String {
