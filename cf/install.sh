@@ -29,8 +29,8 @@ case $ARCH in
 esac
 
 printf "${BLUE}==>${NC} Fetching latest release info...\n"
-RELEASE_JSON=$(curl -s https://api.github.com/repos/$REPO/releases/latest)
-LATEST_TAG=$(echo "$RELEASE_JSON" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
+RELEASE_JSON=$(curl -fsSL https://api.github.com/repos/$REPO/releases/latest)
+LATEST_TAG=$(printf '%s\n' "$RELEASE_JSON" | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"' | head -n 1 | cut -d'"' -f4)
 
 if [ -z "$LATEST_TAG" ]; then
     printf "${RED}Error:${NC} Could not find latest release for $REPO\n"
