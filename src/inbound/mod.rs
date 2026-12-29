@@ -4,9 +4,35 @@ pub mod socks;
 use crate::inbound::socks::proto::SOCKS_VERSION;
 use crate::stats::ConnectionTracker;
 use anyhow::Result;
+use std::io;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
+
+/// Copies data bidirectionally between two streams, treating abrupt client disconnects
+/// (`BrokenPipe`, `ConnectionReset`, `ConnectionAborted`, `NotConnected`) as normal tunnel close.
+pub async fn copy_graceful<A, B>(a: &mut A, b: &mut B) -> io::Result<()>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    match tokio::io::copy_bidirectional(a, b).await {
+        Ok(_) => Ok(()),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::NotConnected
+            ) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
 
 /// Runs a unified inbound TCP listener accepting both HTTP/HTTPS and SOCKS5 on the same port.
 pub async fn run(

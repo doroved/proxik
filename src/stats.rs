@@ -228,8 +228,7 @@ pub fn get_socket_path() -> Result<PathBuf> {
 pub async fn run_ipc_server(tracker: Arc<ConnectionTracker>) -> Result<()> {
     let sock_path = get_socket_path()?;
     if let Some(parent) = sock_path.parent() {
-        std::fs::create_dir_all(parent)
-            .context("Failed to create directory for IPC socket")?;
+        std::fs::create_dir_all(parent).context("Failed to create directory for IPC socket")?;
     }
     if sock_path.exists() {
         let _ = std::fs::remove_file(&sock_path);

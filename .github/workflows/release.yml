@@ -42,13 +42,6 @@ jobs:
         id: get_version
         run: echo "VERSION=${GITHUB_REF#refs/tags/v}" >> $GITHUB_ENV
 
-      - name: Compress binary with UPX
-        run: |
-          wget https://github.com/upx/upx/releases/download/v5.1.1/upx-5.1.1-amd64_linux.tar.xz
-          tar -xvf upx-5.1.1-amd64_linux.tar.xz
-          sudo mv upx-5.1.1-amd64_linux/upx /usr/local/bin/upx
-          upx target/${{ matrix.target }}/release/proxik
-
       - name: Package archive
         shell: bash
         run: |

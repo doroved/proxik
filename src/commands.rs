@@ -293,7 +293,8 @@ pub fn uninstall(yes: bool) -> Result<()> {
         println!("Removed config directory: {:?}", base_dir);
     }
 
-    let default_bin = std::path::PathBuf::from(format!("/usr/local/bin/{}", env!("CARGO_PKG_NAME")));
+    let default_bin =
+        std::path::PathBuf::from(format!("/usr/local/bin/{}", env!("CARGO_PKG_NAME")));
     let current_exe = std::env::current_exe().ok();
 
     if let Some(ref exe) = current_exe

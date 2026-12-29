@@ -59,7 +59,12 @@ pub async fn handle_connection(
     let request = match request {
         Ok(Ok(req)) => req,
         Ok(Err(e)) => {
-            tracing::warn!("[SOCKS5:{}] Handshake error from {}: {}", port, peer_addr, e);
+            tracing::warn!(
+                "[SOCKS5:{}] Handshake error from {}: {}",
+                port,
+                peer_addr,
+                e
+            );
             return;
         }
         Err(_) => {
@@ -100,9 +105,12 @@ async fn handle_request(
                     match resolve_ipv4(&full_addr).await {
                         Ok(addr) => addr,
                         Err(e) => {
-                            let _ =
-                                write_reply(stream, Reply::HostUnreachable, &Address::unspecified())
-                                    .await;
+                            let _ = write_reply(
+                                stream,
+                                Reply::HostUnreachable,
+                                &Address::unspecified(),
+                            )
+                            .await;
                             return Err(e);
                         }
                     }
@@ -124,9 +132,8 @@ async fn handle_request(
             let target = match TcpStream::connect(target_addr).await {
                 Ok(t) => t,
                 Err(e) => {
-                    let _ =
-                        write_reply(stream, Reply::from_io_error(&e), &Address::unspecified())
-                            .await;
+                    let _ = write_reply(stream, Reply::from_io_error(&e), &Address::unspecified())
+                        .await;
                     return Err(e);
                 }
             };
@@ -137,22 +144,16 @@ async fn handle_request(
                 .unwrap_or_else(|_| Address::unspecified());
             write_reply(stream, Reply::Succeeded, &bound_addr).await?;
 
-            let guard = tracker.register(port, "SOCKS5", peer_addr.to_string(), target_display.clone());
+            let guard = tracker.register(
+                port,
+                "SOCKS5",
+                peer_addr.to_string(),
+                target_display.clone(),
+            );
             let mut counted_target = guard.wrap_stream(target);
 
             let start = Instant::now();
-            match tokio::io::copy_bidirectional(stream, &mut counted_target).await {
-                Ok(_) => {}
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::BrokenPipe
-                            | io::ErrorKind::ConnectionReset
-                            | io::ErrorKind::ConnectionAborted
-                            | io::ErrorKind::NotConnected
-                    ) => {}
-                Err(e) => return Err(e),
-            }
+            crate::inbound::copy_graceful(stream, &mut counted_target).await?;
 
             tracing::info!(
                 "[SOCKS5:{}] {} → {} | Sent: {}, Received: {} | Duration: {}",

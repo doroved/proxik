@@ -45,7 +45,7 @@ fn main() -> Result<()> {
         Commands::Log => systemd::show_logs()?,
         Commands::Ls => commands::list(&config),
         Commands::Top => tokio::runtime::Runtime::new()?.block_on(tui::run())?,
-        Commands::Update => tokio::runtime::Runtime::new()?.block_on(updater::update())?,
+        Commands::Update => updater::update()?,
         Commands::Uninstall { yes } => commands::uninstall(yes)?,
     }
 
