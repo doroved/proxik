@@ -40,11 +40,18 @@ fi
 VERSION=${LATEST_TAG#v}
 ASSET_NAME="${BINARY_NAME}-${VERSION}-${TARGET}.tar.gz"
 
-printf "${BLUE}==>${NC} Downloading ${LATEST_TAG} for ${ARCH}...\n"
 DOWNLOAD_URL="https://github.com/$REPO/releases/download/$LATEST_TAG/$ASSET_NAME"
-
 TEMP_DIR=$(mktemp -d)
-curl -fsSL "$DOWNLOAD_URL" -o "$TEMP_DIR/$ASSET_NAME"
+
+printf "${BLUE}==>${NC} Downloading ${LATEST_TAG} for ${ARCH}... (0%%)"
+set -o pipefail
+curl -fL --progress-bar "$DOWNLOAD_URL" -o "$TEMP_DIR/$ASSET_NAME" 2>&1 | tr '\r' '\n' | while IFS= read -r line; do
+    pct=$(printf '%s\n' "$line" | grep -oE '[0-9]+(\.[0-9]+)?%' | tail -n 1 || true)
+    if [ -n "$pct" ]; then
+        printf "\r${BLUE}==>${NC} Downloading ${LATEST_TAG} for ${ARCH}... (%s%%)  " "${pct%%.*}"
+    fi
+done
+printf "\r${BLUE}==>${NC} Downloading ${LATEST_TAG} for ${ARCH}... (100%%)  \n"
 
 printf "${BLUE}==>${NC} Extracting...\n"
 tar -xzf "$TEMP_DIR/$ASSET_NAME" -C "$TEMP_DIR"
