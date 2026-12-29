@@ -46,6 +46,7 @@ fn main() -> Result<()> {
         Commands::Ls => commands::list(&config),
         Commands::Top => tokio::runtime::Runtime::new()?.block_on(tui::run())?,
         Commands::Update => tokio::runtime::Runtime::new()?.block_on(updater::update())?,
+        Commands::Uninstall { yes } => commands::uninstall(yes)?,
     }
 
     Ok(())

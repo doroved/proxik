@@ -117,6 +117,16 @@ To update the application to the latest version from GitHub:
 proxik update
 ```
 
+### Uninstall
+
+To completely remove Proxik (stops and removes the systemd service, deletes `~/.proxik` config directory, and removes the binary):
+
+```bash
+proxik uninstall
+# or skip confirmation prompt:
+proxik uninstall --yes
+```
+
 ### Command Overview
 
 - `add`: Add a unified HTTP + SOCKS5 proxy to configuration.
@@ -131,6 +141,8 @@ proxik update
 - `ls`: Show all configured proxies and their status.
 - `top`: Interactive monitor of active connections and traffic.
 - `update`: Update the application from GitHub.
+- `uninstall`: Completely remove proxik (service, config, and binary).
+  - `-y, --yes`: Skip confirmation prompt.
 
 ## Configuration
 

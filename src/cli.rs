@@ -52,4 +52,10 @@ pub enum Commands {
     Top,
     /// Update the application
     Update,
+    /// Uninstall proxik (stop service, remove systemd unit, config, and binary)
+    Uninstall {
+        /// Skip confirmation prompt
+        #[arg(short, long)]
+        yes: bool,
+    },
 }

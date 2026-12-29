@@ -111,6 +111,36 @@ pub fn show_logs() -> Result<()> {
     Ok(())
 }
 
+pub fn remove_service() -> Result<()> {
+    crate::utils::require_root()?;
+
+    if is_active() {
+        run_systemctl(&["stop", SERVICE_NAME])?;
+        println!("Proxik service stopped.");
+    }
+
+    let _ = Command::new("systemctl")
+        .args(["disable", SERVICE_NAME])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+
+    if Path::new(SERVICE_PATH).exists() {
+        fs::remove_file(SERVICE_PATH)
+            .with_context(|| format!("Failed to remove systemd service file at {}", SERVICE_PATH))?;
+        println!("Removed systemd service file: {}", SERVICE_PATH);
+    }
+
+    let _ = run_systemctl(&["daemon-reload"]);
+    let _ = Command::new("systemctl")
+        .args(["reset-failed", SERVICE_NAME])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+
+    Ok(())
+}
+
 fn run_systemctl(args: &[&str]) -> Result<()> {
     let output = Command::new("systemctl")
         .args(args)

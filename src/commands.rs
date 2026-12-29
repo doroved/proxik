@@ -265,3 +265,49 @@ fn parse_auth(auth: Option<String>) -> Option<(Option<String>, Option<String>)> 
         }
     }
 }
+
+pub fn uninstall(yes: bool) -> Result<()> {
+    utils::require_root()?;
+
+    if !yes {
+        use std::io::{self, Write};
+        print!(
+            "This will stop proxik, remove the systemd service, config (~/.proxik), and binary. Continue? [y/N]: "
+        );
+        io::stdout().flush()?;
+
+        let mut input = String::new();
+        io::stdin().read_line(&mut input)?;
+        let answer = input.trim().to_ascii_lowercase();
+        if answer != "y" && answer != "yes" {
+            println!("Uninstall cancelled.");
+            return Ok(());
+        }
+    }
+
+    systemd::remove_service()?;
+
+    let base_dir = Config::get_base_dir()?;
+    if base_dir.exists() {
+        std::fs::remove_dir_all(&base_dir)?;
+        println!("Removed config directory: {:?}", base_dir);
+    }
+
+    let default_bin = std::path::PathBuf::from(format!("/usr/local/bin/{}", env!("CARGO_PKG_NAME")));
+    let current_exe = std::env::current_exe().ok();
+
+    if let Some(ref exe) = current_exe
+        && exe.exists()
+    {
+        std::fs::remove_file(exe)?;
+        println!("Removed binary: {:?}", exe);
+    }
+
+    if default_bin.exists() && current_exe.as_ref() != Some(&default_bin) {
+        std::fs::remove_file(&default_bin)?;
+        println!("Removed binary: {:?}", default_bin);
+    }
+
+    println!("Proxik has been completely uninstalled.");
+    Ok(())
+}
