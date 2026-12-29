@@ -8,7 +8,8 @@ Lightweight and minimalistic unified HTTP/HTTPS and SOCKS5 proxy server written 
 - **Authentication**: Optional `user:pass` authentication for both HTTP and SOCKS5 on the same port.
 - **Systemd Integration**: Managed cleanly via `systemd` (`proxik.service`), auto-installed on `proxik start`.
 - **Realtime Logs**: Stream live logs from `journalctl -u proxik -n 100 -f -o cat`.
-- **Interactive Connection Monitor**: Built-in terminal UI (`proxik top`) showing live active connections, traffic (Sent/Recv), transfer speed, uptime, sorting, and scrolling.
+- **Per-Port Control**: Enable or disable individual ports (`proxik start <port>` / `proxik stop <port>`) without removing them from config.
+- **Interactive Connection Monitor**: Built-in terminal UI (`proxik top`) showing live active connections, traffic (Sent/Recv), transfer speed, uptime, pause, sorting, and scrolling.
 - **Auto-Config**: Save proxies to `~/.proxik/config.toml` and manage them via CLI commands.
 - **Auto-Update**: Built-in self-update mechanism via GitHub Releases.
 
@@ -112,10 +113,11 @@ proxik ls
 
 Example output:
 ```text
-BIND           STATUS    USER    PASS         URLS (HTTP / SOCKS5)
--------------- --------- ------- ------------ --------------------------------------------------
-0.0.0.0:1080   RUNNING   admin   hello        http://admin:hello@92.123.135.139:1080 | socks5h://admin:hello@92.123.135.139:1080
-0.0.0.0:8080   STOPPED   -       -            http://92.123.135.139:8080 | socks5h://92.123.135.139:8080
+BIND           STATUS     USER    PASS         URLS (HTTP / SOCKS5)
+-------------- ---------- ------- ------------ --------------------------------------------------
+0.0.0.0:1080   RUNNING    admin   hello        http://admin:hello@92.123.135.139:1080 | socks5h://admin:hello@92.123.135.139:1080
+0.0.0.0:8080   DISABLED   -       -            http://92.123.135.139:8080 | socks5h://92.123.135.139:8080
+0.0.0.0:9090   STOPPED    -       -            http://92.123.135.139:9090 | socks5h://92.123.135.139:9090
 ```
 
 ### Self-Update
@@ -162,9 +164,11 @@ Proxies are stored in `~/.proxik/config.toml`.
 port = 1080
 username = "admin"
 password = "password123"
+enabled = true
 
 [[proxies]]
 port = 8080
+enabled = false
 ```
 
 ## License
