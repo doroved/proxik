@@ -228,36 +228,7 @@ pub fn serve(cfg: proxik.config.Config) needs { std.tasks.Tasks, std.sys.Net, st
         return
     }
 
-    std.sys.Process.ignore_sigpipe()
-    let tracker = proxik.stats.new_tracker()
-    let sock_path = proxik.config.get_socket_path()
-
-    scope {
-        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-
-        for i in 0..cfg.proxies.len() {
-            let p = cfg.proxies[i]
-            if !p.enabled {
-                continue
-            }
-            let port = p.port
-            proxik.utils.println("[INBOUND:${port}] listening on 0.0.0.0:${port} (HTTP + SOCKS5)")
-            let t = fork {
-                let u_opt: Option<str> = if cfg.proxies[i].username is .Some(u) { .Some(u.clone()) } else { .None }
-                let p_opt: Option<str> = if cfg.proxies[i].password is .Some(pw) { .Some(pw.clone()) } else { .None }
-                proxik.inbound.run_listener(port, u_opt, p_opt, tracker.share())
-            }
-            tasks.push_linear(move t)
-        }
-
-        // Run Unix-socket IPC server on main thread (std.sys.Unix is non-shareable)
-        proxik.stats.run_ipc_server(sock_path.clone(), tracker.share())
-
-        tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
-    }
-
-    std.sync.Shared.release_mutex(move tracker)
-    let _ = proxik.utils.cmd_quiet_ok("rm", ["-f", sock_path])
+    proxik.inbound.run_server(cfg)
 }
 
 pub fn uninstall(yes: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
