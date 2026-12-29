@@ -67,11 +67,17 @@ Proxik runs as a `systemd` service (`proxik.service`).
 # Start proxik service (automatically installs and enables proxik.service if missing)
 proxik start
 
+# Enable and start specific proxy port(s)
+proxik start 1080 8080
+
 # Restart proxik service
 proxik restart
 
 # Stop proxik service
 proxik stop
+
+# Disable and stop specific proxy port(s) without removing them from config
+proxik stop 1080 8080
 
 # Stream realtime logs (journalctl -u proxik -n 100 -f -o cat)
 proxik log
@@ -137,8 +143,8 @@ proxik uninstall --yes
   - `-a, --auth <user:pass>`: Optional credentials for authentication.
 - `rm <PORT>...`: Remove one or more proxies from configuration.
   - `-a, --all`: Remove all proxies from configuration.
-- `start`: Start `proxik` systemd service (installs unit file if missing).
-- `stop`: Stop `proxik` systemd service.
+- `start [PORT...]`: Start `proxik` systemd service (installs unit file if missing), or enable and start specific port(s).
+- `stop [PORT...]`: Stop `proxik` systemd service, or disable and stop specific port(s).
 - `restart`: Restart `proxik` systemd service.
 - `log`: Stream realtime logs via `journalctl`.
 - `ls`: Show all configured proxies and their status.

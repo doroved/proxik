@@ -27,21 +27,21 @@ fn main() -> Result<()> {
         Commands::Add { port, auth } => commands::add(&mut config, port, auth)?,
         Commands::Rm { ports, all } => commands::remove(&mut config, ports, all)?,
         Commands::Serve => commands::serve(&config)?,
-        Commands::Start => {
-            if config.proxies.is_empty() {
-                println!("No proxies configured. Use 'proxik add' to add one.");
-                return Ok(());
-            }
-            systemd::start()?;
-        }
+        Commands::Start { ports } => commands::start(&mut config, ports)?,
         Commands::Restart => {
             if config.proxies.is_empty() {
                 println!("No proxies configured in ~/.proxik/config.toml");
                 return Ok(());
             }
+            if !config.has_enabled_proxies() {
+                println!(
+                    "All configured proxies are disabled. Use 'proxik start <PORT>' to enable one."
+                );
+                return Ok(());
+            }
             systemd::restart()?;
         }
-        Commands::Stop => systemd::stop()?,
+        Commands::Stop { ports } => commands::stop(&mut config, ports)?,
         Commands::Log => systemd::show_logs()?,
         Commands::Ls => commands::list(&config),
         Commands::Top => tokio::runtime::Runtime::new()?.block_on(tui::run())?,

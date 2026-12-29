@@ -38,12 +38,18 @@ pub enum Commands {
     /// Internal command executed by systemd to run proxies in foreground
     #[command(hide = true)]
     Serve,
-    /// Start proxik systemd service (installs service if missing)
-    Start,
+    /// Start proxik systemd service, or enable and start specific port(s)
+    Start {
+        /// Specific port(s) to enable and start (omit to start the whole service)
+        ports: Vec<u16>,
+    },
     /// Restart proxik systemd service
     Restart,
-    /// Stop proxik systemd service
-    Stop,
+    /// Stop proxik systemd service, or disable and stop specific port(s)
+    Stop {
+        /// Specific port(s) to disable and stop (omit to stop the whole service)
+        ports: Vec<u16>,
+    },
     /// Show realtime service logs (journalctl)
     Log,
     /// List configured proxies

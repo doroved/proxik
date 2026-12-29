@@ -3,12 +3,18 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
+fn default_enabled() -> bool {
+    true
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ProxyConfig {
     pub port: u16,
     pub username: Option<String>,
     pub password: Option<String>,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default, Clone)]
@@ -73,5 +79,18 @@ impl Config {
         } else {
             None
         }
+    }
+
+    /// Sets `enabled` for a proxy by port.
+    /// Returns `Some(changed)` if the port exists, or `None` if not found.
+    pub fn set_enabled(&mut self, port: u16, enabled: bool) -> Option<bool> {
+        let proxy = self.proxies.iter_mut().find(|p| p.port == port)?;
+        let changed = proxy.enabled != enabled;
+        proxy.enabled = enabled;
+        Some(changed)
+    }
+
+    pub fn has_enabled_proxies(&self) -> bool {
+        self.proxies.iter().any(|p| p.enabled)
     }
 }

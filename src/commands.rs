@@ -15,6 +15,7 @@ pub fn add(config: &mut Config, port: u16, auth: Option<String>) -> Result<()> {
         port,
         username,
         password,
+        enabled: true,
     };
 
     match config.add_proxy(proxy.clone()) {
@@ -74,8 +75,99 @@ pub fn remove(config: &mut Config, ports: Vec<u16>, all: bool) -> Result<()> {
     if removed_any {
         config.save()?;
         if systemd::is_active() {
-            if config.proxies.is_empty() {
-                println!("No proxies left. Stopping service...");
+            if !config.has_enabled_proxies() {
+                println!("No enabled proxies left. Stopping service...");
+                systemd::stop()?;
+            } else {
+                println!("Proxik service is running. Restarting to apply changes...");
+                systemd::restart()?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+pub fn start(config: &mut Config, ports: Vec<u16>) -> Result<()> {
+    if ports.is_empty() {
+        if config.proxies.is_empty() {
+            println!("No proxies configured. Use 'proxik add' to add one.");
+            return Ok(());
+        }
+        if !config.has_enabled_proxies() {
+            println!(
+                "All configured proxies are disabled. Use 'proxik start <PORT>' to enable one."
+            );
+            return Ok(());
+        }
+        return systemd::start();
+    }
+
+    let mut found_any = false;
+    let mut changed_any = false;
+
+    for p in ports {
+        match config.set_enabled(p, true) {
+            Some(true) => {
+                println!("Proxy on port {p} enabled.");
+                found_any = true;
+                changed_any = true;
+            }
+            Some(false) => {
+                println!("Proxy on port {p} is already enabled.");
+                found_any = true;
+            }
+            None => {
+                println!("No proxy found on port {p} in config.");
+            }
+        }
+    }
+
+    if changed_any {
+        config.save()?;
+    }
+
+    if found_any {
+        if systemd::is_active() {
+            if changed_any {
+                println!("Proxik service is running. Restarting to apply changes...");
+                systemd::restart()?;
+            }
+        } else {
+            systemd::start()?;
+        }
+    }
+
+    Ok(())
+}
+
+pub fn stop(config: &mut Config, ports: Vec<u16>) -> Result<()> {
+    if ports.is_empty() {
+        return systemd::stop();
+    }
+
+    let mut changed_any = false;
+
+    for p in ports {
+        match config.set_enabled(p, false) {
+            Some(true) => {
+                println!("Proxy on port {p} disabled.");
+                changed_any = true;
+            }
+            Some(false) => {
+                println!("Proxy on port {p} is already disabled.");
+            }
+            None => {
+                println!("No proxy found on port {p} in config.");
+            }
+        }
+    }
+
+    if changed_any {
+        config.save()?;
+        if systemd::is_active() {
+            if !config.has_enabled_proxies() {
+                println!("No enabled proxies left. Stopping service...");
                 systemd::stop()?;
             } else {
                 println!("Proxik service is running. Restarting to apply changes...");
@@ -97,6 +189,7 @@ pub fn list(config: &Config) {
 
     struct Row {
         bind: String,
+        enabled: bool,
         is_running: bool,
         user: String,
         pass: String,
@@ -109,7 +202,8 @@ pub fn list(config: &Config) {
         .iter()
         .map(|proxy| {
             let bind = format!("0.0.0.0:{}", proxy.port);
-            let is_running = utils::check_process_name_on_port(proxy.port, "proxik");
+            let is_running =
+                proxy.enabled && utils::check_process_name_on_port(proxy.port, "proxik");
 
             let (http_url, socks_url) = match (&proxy.username, &proxy.password) {
                 (Some(u), Some(p)) => (
@@ -124,6 +218,7 @@ pub fn list(config: &Config) {
 
             Row {
                 bind,
+                enabled: proxy.enabled,
                 is_running,
                 user: proxy.username.clone().unwrap_or_else(|| "-".to_string()),
                 pass: proxy.password.clone().unwrap_or_else(|| "-".to_string()),
@@ -140,7 +235,7 @@ pub fn list(config: &Config) {
         .unwrap_or(0)
         .max("BIND".len())
         + 2;
-    let w_status = "STOPPED".len() + 2;
+    let w_status = "DISABLED".len() + 2;
     let w_user = rows
         .iter()
         .map(|r| r.user.len())
@@ -166,11 +261,17 @@ pub fn list(config: &Config) {
     );
 
     for r in &rows {
-        let status_padded = format!(
-            "{:<w_status$}",
-            if r.is_running { "RUNNING" } else { "STOPPED" }
-        );
-        let status = if r.is_running {
+        let status_label = if !r.enabled {
+            "DISABLED"
+        } else if r.is_running {
+            "RUNNING"
+        } else {
+            "STOPPED"
+        };
+        let status_padded = format!("{status_label:<w_status$}");
+        let status = if !r.enabled {
+            status_padded.yellow()
+        } else if r.is_running {
             status_padded.green()
         } else {
             status_padded.red()
@@ -189,13 +290,20 @@ pub fn list(config: &Config) {
 }
 
 pub fn serve(config: &Config) -> Result<()> {
-    if config.proxies.is_empty() {
-        tracing::warn!("No proxies configured in ~/.proxik/config.toml");
+    let active_proxies: Vec<ProxyConfig> = config
+        .proxies
+        .iter()
+        .filter(|p| p.enabled)
+        .cloned()
+        .collect();
+
+    if active_proxies.is_empty() {
+        tracing::warn!("No enabled proxies configured in ~/.proxik/config.toml");
         return Ok(());
     }
 
     let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(run_proxies(config.proxies.clone()))
+    rt.block_on(run_proxies(active_proxies))
 }
 
 async fn run_proxies(proxies: Vec<ProxyConfig>) -> Result<()> {
