@@ -1,60 +1,97 @@
 # Proxik (Blood Edition)
 
 > [!NOTE]
-> **This `blood` branch contains an experimental rewrite of Proxik in the [Blood](https://github.com/anomalyco/blood) programming language (`blood 0.0.25`, zero external dependencies — pure `std`).**
-> For the production Rust version, see the `main` branch. See [BENCHMARKS.md](BENCHMARKS.md) for Rust vs Blood build, binary size, and throughput comparisons.
+> **This `blood` branch is an experimental zero-dependency rewrite of Proxik in the [Blood](https://github.com/anomalyco/blood) programming language (`blood 0.0.25`, pure `std`).**
+> For the production Rust version and prebuilt Linux releases, see the [`main`](https://github.com/doroved/proxik/tree/main) branch.
+> See [BENCHMARKS.md](BENCHMARKS.md) for Rust vs Blood comparisons (build time, binary size, startup latency, and throughput).
 
-Lightweight and minimalistic unified HTTP/HTTPS and SOCKS5 proxy server rewritten in Blood.
+Lightweight, zero-dependency unified HTTP/HTTPS and SOCKS5 proxy server written in Blood.
 
 ## Features
 
+- **Zero External Dependencies**: Built entirely on Blood's `std` (`std.sys.Net`, `std.sys.Poll`, `std.sys.Unix`, `std.sys.Dns`, `std.tasks`, `std.json`, `std.enc`).
+- **Tiny Native Binary**: ~766 KB (`--opt 3 --lto full`) or **~478 KB** (`--opt z --lto full`), automatically stripped by Blood in release mode.
 - **Unified Port (HTTP + SOCKS5)**: Every configured port automatically accepts both HTTP/HTTPS (`CONNECT`) and SOCKS5 (TCP + UDP association) connections.
 - **Authentication**: Optional `user:pass` authentication for both HTTP and SOCKS5 on the same port.
-- **Systemd Integration**: Managed cleanly via `systemd` (`proxik.service`), auto-installed on `proxik start`.
+- **Systemd Integration**: Managed via `systemd` (`proxik.service`), auto-installed on `proxik start`.
 - **Realtime Logs**: Stream live logs from `journalctl -u proxik -n 100 -f -o cat`.
-- **Interactive Connection Monitor**: Built-in terminal UI (`proxik top`) showing live active connections, traffic (Sent/Recv), transfer speed, uptime, sorting, and scrolling.
-- **Auto-Config**: Save proxies to `~/.proxik/config.toml` and manage them via CLI commands.
-- **Auto-Update**: Built-in self-update mechanism via GitHub Releases.
+- **Interactive Connection Monitor**: Built-in ANSI terminal UI (`proxik top`) showing live active connections, traffic (Sent/Recv), transfer speed, uptime, pause, sorting, and scrolling.
+- **Per-Port Control**: Enable/disable individual ports (`proxik start <port>` / `proxik stop <port>`) without removing them from `~/.proxik/config.toml`.
 
-## Installation
+## Prerequisites
 
-The easiest way to install Proxik on Linux (x86_64 or aarch64) is:
+Install the Blood compiler (`0.0.25+`):
 
 ```bash
-curl -fsSL https://proxik.pages.dev | bash
+curl -fsSL https://blood-lang.org/install.sh | sh
+export PATH="$HOME/.blood/bin:$PATH"
 ```
 
-<details>
-<summary>Alternative installation method</summary>
+## Building
+
+### Using `make` (Recommended)
 
 ```bash
-curl -sSL https://raw.githubusercontent.com/doroved/proxik/main/cf/install.sh | bash
+# Release build optimized for speed (--opt 3 --lto full) -> ./proxik (~766 KB)
+make build
+
+# Release build optimized for size (--opt z --lto full) -> ./proxik (~478 KB)
+make build-small
+
+# Typecheck / lint / clean
+make check
+make lint
+make clean
 ```
 
-</details>
-
-### Manual Build (Blood)
+### Direct `blood` Commands
 
 ```bash
+# Typecheck
 blood check
-blood build -o proxik
+
+# Release build (max speed)
+blood build --release --opt 3 --lto full -o ./proxik
+
+# Release build (smallest binary)
+blood build --release --opt z --lto full -o ./proxik
+
+# Cross-compile for Linux
+blood build --release --opt 3 --lto full --target x86_64-unknown-linux-gnu -o ./proxik
 ```
 
-The binary will be available at `./proxik`.
+> Release builds are stripped automatically by Blood (pass `--symbols` only if you want to keep debug symbols).
+
+## Project Structure
+
+```text
+package.blood         # Blood package manifest (zero external deps)
+Makefile              # Build shortcuts
+BENCHMARKS.md         # Rust vs Blood benchmark comparison
+src/
+├── main.blood        # CLI entry point & argument parsing
+├── commands.blood    # Command handlers (add, rm, start, stop, ls, serve, uninstall)
+├── config.blood      # ~/.proxik/config.toml parser & serializer
+├── inbound.blood     # Unified HTTP/HTTPS + RFC 1928/1929 SOCKS5 (TCP + UDP) & Poll copy loop
+├── stats.blood       # Live connection tracker & Unix-socket IPC (~/.proxik/proxik.sock)
+├── tui.blood         # Interactive `proxik top` monitor
+├── systemd.blood     # systemd service management & journalctl logs
+├── updater.blood     # Self-updater via curl + tar
+└── utils.blood       # IPv4 resolution, public IP detection, formatting, process helpers
+```
 
 ## Usage
 
 ### Configuration Management
 
-Manage your `~/.proxik/config.toml` configuration easily:
+Manage your `~/.proxik/config.toml` configuration:
 
 ```bash
 # Add a new proxy port (accepts both HTTP and SOCKS5)
-# Note: If the systemd service is running, it will automatically restart to apply changes!
-proxik add --port 1080 --auth admin:hello
+proxik add -p 1080 -a admin:hello
 
 # Add a proxy without authentication
-proxik add --port 8080
+proxik add -p 8080
 
 # Remove one or more proxies from config by port
 proxik rm 1080
@@ -65,8 +102,6 @@ proxik rm --all
 ```
 
 ### Service Management (systemd)
-
-Proxik runs as a `systemd` service (`proxik.service`).
 
 ```bash
 # Start proxik service (automatically installs and enables proxik.service if missing)
@@ -90,8 +125,6 @@ proxik log
 
 ### Live Connection Monitor
 
-Monitor all active connections in real time with traffic counters and transfer speed:
-
 ```bash
 proxik top
 ```
@@ -99,9 +132,8 @@ proxik top
 ![Proxik Top Monitor](assets/top.png)
 
 Controls:
-- `↑` / `↓`, `j` / `k`, Mouse wheel: Scroll connections
-- `PgUp` / `PgDn`, `Ctrl+u` / `Ctrl+d`: Page up/down
-- `g` / `G`, `Home` / `End`: Jump to top/bottom
+- `↑` / `↓`, `j` / `k`: Scroll connections
+- `g` / `G`: Jump to top/bottom
 - `s`: Cycle sort column (Speed, Sent, Recv, Duration, Port)
 - `r`: Reverse sort order
 - `p` / `Space`: Pause / Resume updates
@@ -109,31 +141,19 @@ Controls:
 
 ### List and Status
 
-To see all configured proxies and their current status:
-
 ```bash
 proxik ls
 ```
 
 Example output:
 ```text
-BIND           STATUS    USER    PASS         URLS (HTTP / SOCKS5)
--------------- --------- ------- ------------ --------------------------------------------------
-0.0.0.0:1080   RUNNING   admin   hello        http://admin:hello@92.123.135.139:1080 | socks5h://admin:hello@92.123.135.139:1080
-0.0.0.0:8080   STOPPED   -       -            http://92.123.135.139:8080 | socks5h://92.123.135.139:8080
-```
-
-### Self-Update
-
-To update the application to the latest version from GitHub:
-
-```bash
-proxik update
+BIND            STATUS     USER       PASS           URLS (HTTP / SOCKS5)
+--------------- ---------- ---------- -------------- --------------------------------------------------
+0.0.0.0:1080    RUNNING    admin      hello          http://admin:hello@92.123.135.139:1080 | socks5h://admin:hello@92.123.135.139:1080
+0.0.0.0:8080    DISABLED   -          -              http://92.123.135.139:8080 | socks5h://92.123.135.139:8080
 ```
 
 ### Uninstall
-
-To completely remove Proxik (stops and removes the systemd service, deletes `~/.proxik` config directory, and removes the binary):
 
 ```bash
 proxik uninstall
@@ -141,35 +161,20 @@ proxik uninstall
 proxik uninstall --yes
 ```
 
-### Command Overview
-
-- `add`: Add a unified HTTP + SOCKS5 proxy to configuration.
-  - `-p, --port <PORT>`: Listen port (default: `1080`).
-  - `-a, --auth <user:pass>`: Optional credentials for authentication.
-- `rm <PORT>...`: Remove one or more proxies from configuration.
-  - `-a, --all`: Remove all proxies from configuration.
-- `start [PORT...]`: Start `proxik` systemd service (installs unit file if missing), or enable and start specific port(s).
-- `stop [PORT...]`: Stop `proxik` systemd service, or disable and stop specific port(s).
-- `restart`: Restart `proxik` systemd service.
-- `log`: Stream realtime logs via `journalctl`.
-- `ls`: Show all configured proxies and their status.
-- `top`: Interactive monitor of active connections and traffic.
-- `update`: Update the application from GitHub.
-- `uninstall`: Completely remove proxik (service, config, and binary).
-  - `-y, --yes`: Skip confirmation prompt.
-
 ## Configuration
 
-Proxies are stored in `~/.proxik/config.toml`.
+Proxies are stored in `~/.proxik/config.toml` (100% compatible with the Rust version):
 
 ```toml
 [[proxies]]
 port = 1080
 username = "admin"
 password = "password123"
+enabled = true
 
 [[proxies]]
 port = 8080
+enabled = false
 ```
 
 ## License
