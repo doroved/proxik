@@ -241,7 +241,7 @@ pub async fn run_ipc_server(tracker: Arc<ConnectionTracker>) -> Result<()> {
         let (mut stream, _) = listener.accept().await?;
         let tracker = Arc::clone(&tracker);
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_millis(500));
+            let mut ticker = tokio::time::interval(Duration::from_secs(2));
             loop {
                 ticker.tick().await;
                 let snapshot = tracker.snapshot();

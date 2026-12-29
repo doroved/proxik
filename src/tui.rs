@@ -98,6 +98,7 @@ struct App {
     uptime_ms: u64,
     rows: Vec<ConnectionRow>,
     connected: bool,
+    paused: bool,
     last_page_size: usize,
 }
 
@@ -116,6 +117,7 @@ impl App {
             uptime_ms: 0,
             rows: Vec::new(),
             connected: false,
+            paused: false,
             last_page_size: 10,
         }
     }
@@ -261,6 +263,7 @@ impl App {
                     }
                     KeyCode::Char('s') => self.sort_by = self.sort_by.next(),
                     KeyCode::Char('r') => self.sort_desc = !self.sort_desc,
+                    KeyCode::Char('p') | KeyCode::Char(' ') => self.paused = !self.paused,
                     _ => {}
                 }
             }
@@ -290,17 +293,24 @@ impl App {
     }
 
     fn render_header(&self, f: &mut Frame, area: Rect) {
-        let status_span = if self.connected {
+        let status_span = if !self.connected {
+            Span::styled(
+                " ○ OFFLINE",
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            )
+        } else if self.paused {
+            Span::styled(
+                " ⏸ PAUSED",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
             Span::styled(
                 " ● LIVE",
                 Style::default()
                     .fg(Color::Green)
                     .add_modifier(Modifier::BOLD),
-            )
-        } else {
-            Span::styled(
-                " ○ OFFLINE",
-                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
             )
         };
 
@@ -481,6 +491,8 @@ fn render_footer(f: &mut Frame, area: Rect) {
         Span::raw(" Sort  "),
         Span::styled("r", Style::default().fg(Color::Cyan)),
         Span::raw(" Reverse  "),
+        Span::styled("p/Space", Style::default().fg(Color::Cyan)),
+        Span::raw(" Pause  "),
         Span::styled("q/Esc", Style::default().fg(Color::Cyan)),
         Span::raw(" Quit"),
     ]))
@@ -531,7 +543,7 @@ pub async fn run() -> Result<()> {
     let mut app = App::new();
 
     loop {
-        if rx.has_changed().unwrap_or(false) {
+        if !app.paused && rx.has_changed().unwrap_or(false) {
             let state = rx.borrow_and_update().clone();
             app.apply_feed(state);
         }

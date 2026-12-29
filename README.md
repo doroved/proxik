@@ -93,6 +93,7 @@ Controls:
 - `g` / `G`, `Home` / `End`: Jump to top/bottom
 - `s`: Cycle sort column (Speed, Sent, Recv, Duration, Port)
 - `r`: Reverse sort order
+- `p` / `Space`: Pause / Resume updates
 - `q` / `Esc` / `Ctrl+c`: Quit
 
 ### List and Status
