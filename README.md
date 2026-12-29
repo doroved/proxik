@@ -1,6 +1,10 @@
-# Proxik
+# Proxik (Blood Edition)
 
-Lightweight and minimalistic unified HTTP/HTTPS and SOCKS5 proxy server written in Rust.
+> [!NOTE]
+> **This `blood` branch contains an experimental rewrite of Proxik in the [Blood](https://github.com/anomalyco/blood) programming language (`blood 0.0.25`, zero external dependencies — pure `std`).**
+> For the production Rust version, see the `main` branch. See [BENCHMARKS.md](BENCHMARKS.md) for Rust vs Blood build, binary size, and throughput comparisons.
+
+Lightweight and minimalistic unified HTTP/HTTPS and SOCKS5 proxy server rewritten in Blood.
 
 ## Features
 
@@ -29,13 +33,14 @@ curl -sSL https://raw.githubusercontent.com/doroved/proxik/main/cf/install.sh | 
 
 </details>
 
-### Manual Build
+### Manual Build (Blood)
 
 ```bash
-cargo build --release
+blood check
+blood build -o proxik
 ```
 
-The binary will be available at `target/release/proxik`.
+The binary will be available at `./proxik`.
 
 ## Usage
 
