@@ -1,9 +1,10 @@
 # Proxik (Blood Edition)
 
 > [!NOTE]
-> **This `blood` branch is an experimental zero-dependency rewrite of Proxik in the [Blood](https://github.com/anomalyco/blood) programming language (`blood 0.0.25`, pure `std`).**
-> For the production Rust version and prebuilt Linux releases, see the [`main`](https://github.com/doroved/proxik/tree/main) branch.
-> See [BENCHMARKS.md](BENCHMARKS.md) for Rust vs Blood comparisons (build time, binary size, startup latency, and throughput).
+> **This `blood` branch is an experimental zero-dependency rewrite of Proxik in the [Blood](https://github.com/anomalyco/blood) programming language (`blood 0.0.25`, pure `std`, worker-pool model).**
+> - Looking for the unified single-thread `epoll`/`kqueue` event-loop version (6 threads instead of 75, lower RSS)? See the [`blood-epoll`](https://github.com/doroved/proxik/tree/blood-epoll) branch.
+> - For the production Rust version and prebuilt Linux releases, see the [`main`](https://github.com/doroved/proxik/tree/main) branch.
+> - See [BENCHMARKS.md](BENCHMARKS.md) for Rust vs Blood comparisons (build time, binary size, startup latency, and throughput).
 
 Lightweight, zero-dependency unified HTTP/HTTPS and SOCKS5 proxy server written in Blood.
 
