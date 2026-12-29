@@ -129,6 +129,22 @@ proxik stop 1080 8080
 proxik log
 ```
 
+### Testing Without Systemd (Isolated Mode)
+
+You can test `proxik-blood` in the foreground without installing a systemd service and without conflicting with an already running Rust `proxik` instance by passing a separate `HOME` directory and free port:
+
+```bash
+HOME=/tmp/blood-test proxik-blood add -p 10888 -a test:test
+HOME=/tmp/blood-test proxik-blood serve
+```
+
+In a second terminal / SSH session:
+
+```bash
+HOME=/tmp/blood-test proxik-blood ls
+HOME=/tmp/blood-test proxik-blood top
+```
+
 ### Live Connection Monitor
 
 ```bash
