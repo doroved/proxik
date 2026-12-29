@@ -85,6 +85,8 @@ Monitor all active connections in real time with traffic counters and transfer s
 proxik top
 ```
 
+![Proxik Top Monitor](assets/top.png)
+
 Controls:
 - `↑` / `↓`, `j` / `k`, Mouse wheel: Scroll connections
 - `PgUp` / `PgDn`, `Ctrl+u` / `Ctrl+d`: Page up/down
