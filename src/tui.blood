@@ -307,42 +307,77 @@ pub fn run() needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.s
                         if kr is .Ok(kn) {
                             if kn > 0 {
                                 let kv = key_buf.view_of()
-                                let k = kv[0]
-                                if k == 113 || k == 3 { // 'q' or Ctrl+C
+                                if kn == 1 && kv[0] == 27 {
+                                    // Lone Esc key -> quit
                                     running = false
-                                } else if k == 27 {
-                                    if kn >= 3 && kv[1] == 91 {
-                                        if kv[2] == 65 && selected > 0 { // Up
-                                            selected -= 1
-                                        } else if kv[2] == 66 && selected + 1 < rows.len() { // Down
-                                            selected += 1
-                                        } else if kn >= 4 && kv[2] == 53 && kv[3] == 126 { // PgUp
-                                            selected = if selected > page_step { selected - page_step } else { 0 }
-                                        } else if kn >= 4 && kv[2] == 54 && kv[3] == 126 && rows.len() > 0 { // PgDn
-                                            let next = selected + page_step
-                                            selected = if next >= rows.len() { rows.len() - 1 } else { next }
+                                    redraw = true
+                                } else {
+                                    let idx: u64 = 0
+                                    while idx < kn && running {
+                                        let k = kv[idx]
+                                        if k == 113 || k == 3 { // 'q' or Ctrl+C
+                                            running = false
+                                            idx += 1
+                                        } else if k == 27 {
+                                            if idx + 2 < kn && (kv[idx + 1] == 91 || kv[idx + 1] == 79) {
+                                                // CSI (\x1b[...) or SS3 (\x1bO...) sequence (arrows, trackpad scroll, PgUp/PgDn, mouse)
+                                                let c = kv[idx + 2]
+                                                if c == 65 { // Up (\x1b[A or \x1bOA)
+                                                    if selected > 0 { selected -= 1 }
+                                                    idx += 3
+                                                } else if c == 66 { // Down (\x1b[B or \x1bOB)
+                                                    if selected + 1 < rows.len() { selected += 1 }
+                                                    idx += 3
+                                                } else if kv[idx + 1] == 91 && idx + 3 < kn && c == 53 && kv[idx + 3] == 126 { // PgUp (\x1b[5~)
+                                                    selected = if selected > page_step { selected - page_step } else { 0 }
+                                                    idx += 4
+                                                } else if kv[idx + 1] == 91 && idx + 3 < kn && c == 54 && kv[idx + 3] == 126 { // PgDn (\x1b[6~)
+                                                    if rows.len() > 0 {
+                                                        let next = selected + page_step
+                                                        selected = if next >= rows.len() { rows.len() - 1 } else { next }
+                                                    }
+                                                    idx += 4
+                                                } else {
+                                                    // Skip unknown CSI/SS3 escape sequence (e.g. mouse, focus, F-keys) without quitting
+                                                    idx += 2
+                                                    while idx < kn && !(kv[idx] >= 64 && kv[idx] <= 126) {
+                                                        idx += 1
+                                                    }
+                                                    if idx < kn { idx += 1 }
+                                                }
+                                            } else {
+                                                // Ignore unknown escape sequence
+                                                idx += 1
+                                            }
+                                        } else if k == 106 { // 'j'
+                                            if selected + 1 < rows.len() { selected += 1 }
+                                            idx += 1
+                                        } else if k == 107 { // 'k'
+                                            if selected > 0 { selected -= 1 }
+                                            idx += 1
+                                        } else if k == 103 { // 'g'
+                                            selected = 0
+                                            idx += 1
+                                        } else if k == 71 { // 'G'
+                                            if rows.len() > 0 { selected = rows.len() - 1 }
+                                            idx += 1
+                                        } else if k == 115 { // 's'
+                                            sort_mode = (sort_mode + 1) % 5
+                                            sort_rows(mut rows, sort_mode, sort_desc)
+                                            idx += 1
+                                        } else if k == 114 { // 'r'
+                                            sort_desc = !sort_desc
+                                            sort_rows(mut rows, sort_mode, sort_desc)
+                                            idx += 1
+                                        } else if k == 112 || k == 32 { // 'p' or Space
+                                            paused = !paused
+                                            idx += 1
+                                        } else {
+                                            idx += 1
                                         }
-                                    } else {
-                                        running = false
                                     }
-                                } else if k == 106 && selected + 1 < rows.len() { // 'j'
-                                    selected += 1
-                                } else if k == 107 && selected > 0 { // 'k'
-                                    selected -= 1
-                                } else if k == 103 { // 'g'
-                                    selected = 0
-                                } else if k == 71 && rows.len() > 0 { // 'G'
-                                    selected = rows.len() - 1
-                                } else if k == 115 { // 's'
-                                    sort_mode = (sort_mode + 1) % 5
-                                    sort_rows(mut rows, sort_mode, sort_desc)
-                                } else if k == 114 { // 'r'
-                                    sort_desc = !sort_desc
-                                    sort_rows(mut rows, sort_mode, sort_desc)
-                                } else if k == 112 || k == 32 { // 'p' or Space
-                                    paused = !paused
+                                    redraw = true
                                 }
-                                redraw = true
                             }
                         }
                     } else if ev.token.raw == 2 {
@@ -459,7 +494,7 @@ pub fn run() needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.s
                 if (try std.sys.Stdio.read_in(mut key_buf)) is .Ok(kn) {
                     if kn > 0 {
                         let k = key_buf.view_of()[0]
-                        if k == 113 || k == 3 || k == 27 {
+                        if k == 113 || k == 3 || (kn == 1 && k == 27) {
                             running = false
                         }
                     }
