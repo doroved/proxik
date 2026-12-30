@@ -38,6 +38,51 @@ priv fn format_traffic(bytes: u64, speed: u64) -> str {
     }
 }
 
+priv fn get_term_size() -> (u64, u64) needs { std.sys.Process } {
+    let res = proxik.utils.cmd_capture("sh", ["-c", "stty size </dev/tty 2>/dev/null"]) catch {
+        _ => return (24, 120)
+    }
+    if !proxik.utils.is_exit_ok(res.status) {
+        return (24, 120)
+    }
+    let parts = res.stdout.trim().split(" ")
+    if parts.len() < 2 {
+        return (24, 120)
+    }
+    let r_opt: Option<u64> = try std.num.parse_u64(parts[0].trim())
+    let c_opt: Option<u64> = try std.num.parse_u64(parts[parts.len() - 1].trim())
+    let rows = r_opt ?? 24
+    let cols = c_opt ?? 120
+    let clamped_r = if rows < 10 { 10 } else { rows }
+    let clamped_c = if cols < 80 { 80 } else { cols }
+    (clamped_r, clamped_c)
+}
+
+priv fn save_tty_state() -> Option<str> needs { std.sys.Process } {
+    let res = proxik.utils.cmd_capture("sh", ["-c", "stty -g </dev/tty 2>/dev/null"]) catch {
+        _ => return .None
+    }
+    if proxik.utils.is_exit_ok(res.status) {
+        let s = res.stdout.trim()
+        if !s.is_empty() {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+priv fn enter_raw_mode() needs { std.sys.Process } {
+    let _ = proxik.utils.cmd_quiet_ok("sh", ["-c", "stty raw -echo </dev/tty 2>/dev/null"])
+}
+
+priv fn restore_tty_state(saved: Option<str>) needs { std.sys.Process } {
+    if saved is .Some(st) {
+        let _ = proxik.utils.cmd_quiet_ok("sh", ["-c", "stty '${st}' </dev/tty 2>/dev/null"])
+    } else {
+        let _ = proxik.utils.cmd_quiet_ok("sh", ["-c", "stty sane </dev/tty 2>/dev/null"])
+    }
+}
+
 priv fn sort_rows(mut rows: Vec<ConnRow>, mode: u64, desc: bool) {
     let n = rows.len()
     if n <= 1 {
@@ -100,6 +145,8 @@ priv fn sort_rows(mut rows: Vec<ConnRow>, mode: u64, desc: bool) {
 }
 
 priv fn render_screen(
+    term_rows: u64,
+    term_cols: u64,
     connected: bool,
     paused: bool,
     uptime_ms: u64,
@@ -112,7 +159,10 @@ priv fn render_screen(
     selected: u64,
     rows: Vec<ConnRow>,
 ) needs { std.sys.Stdio } {
-    let out = "\x1b[2J\x1b[H"
+    let out = "\x1b[H"
+    let inner_w = if term_cols > 2 { term_cols - 2 } else { 78 }
+    let horiz = proxik.utils.repeat_str("─", inner_w)
+
     let status = if !connected {
         "\x1b[1;31m○ OFFLINE\x1b[0m"
     } else if paused {
@@ -122,39 +172,75 @@ priv fn render_screen(
     }
     let arrow = if sort_desc { "↓" } else { "↑" }
 
-    // Header
-    out.push("\x1b[1;30;46m PROXIK \x1b[0m ${status} │ Up: ${proxik.utils.format_duration(uptime_ms)} │ Conns: \x1b[1m${rows.len()}\x1b[0m │ Sent: \x1b[33m${format_traffic(total_tx, total_tx_speed)}\x1b[0m │ Recv: \x1b[32m${format_traffic(total_rx, total_rx_speed)}\x1b[0m │ Sort: \x1b[35m${sort_label(sort_mode)} ${arrow}\x1b[0m\r\n")
-    out.push("\x1b[36m${proxik.utils.repeat_str("─", 118)}\x1b[0m\r\n")
+    // 1. Header box (3 rows)
+    out.push("\x1b[90m╭${horiz}╮\x1b[0m\r\n")
+    out.push("\x1b[90m│\x1b[0m \x1b[1;30;46m PROXIK \x1b[0m ${status} \x1b[90m│\x1b[0m Up: ${proxik.utils.format_duration(uptime_ms)} \x1b[90m│\x1b[0m Conns: \x1b[1m${rows.len()}\x1b[0m \x1b[90m│\x1b[0m Sent: \x1b[33m${format_traffic(total_tx, total_tx_speed)}\x1b[0m \x1b[90m│\x1b[0m Recv: \x1b[32m${format_traffic(total_rx, total_rx_speed)}\x1b[0m \x1b[90m│\x1b[0m Sort: \x1b[35m${sort_label(sort_mode)} ${arrow}\x1b[0m\x1b[K\x1b[${term_cols}G\x1b[90m│\x1b[0m\r\n")
+    out.push("\x1b[90m╰${horiz}╯\x1b[0m\r\n")
+
+    // 2. Active Connections box (fills remaining height down to footer)
+    // Layout: 3 header + 1 top border + 1 col header + max_visible data rows + 1 bottom border + 1 footer = term_rows
+    let max_visible: u64 = if term_rows > 7 { term_rows - 7 } else { 3 }
+    let sel_display = if rows.len() == 0 { 0 } else { selected + 1 }
+    let title = " Active Connections (${sel_display}/${rows.len()}) "
+    let rem_top = if inner_w > title.len() + 1 { inner_w - title.len() - 1 } else { 0 }
+    out.push("\x1b[90m╭─\x1b[0m${title}\x1b[90m${proxik.utils.repeat_str("─", rem_top)}╮\x1b[0m\r\n")
+
+    // Dynamic column widths (fixed cols: marker 2 + port 7 + proto 8 + client 22 + dur 10 + sent 22 + recv 22 = 93)
+    let fixed_w: u64 = 93
+    let target_w: u64 = if inner_w > fixed_w + 16 { inner_w - fixed_w } else { 24 }
+    let target_trunc = if target_w > 2 { target_w - 2 } else { 22 }
 
     if !connected {
-        out.push("\x1b[33mWaiting for proxik service... (run 'proxik start' if not running)\x1b[0m\r\n")
+        out.push("\x1b[90m│\x1b[0m \x1b[33mWaiting for proxik service... (run 'proxik start' if not running)\x1b[0m\x1b[K\x1b[${term_cols}G\x1b[90m│\x1b[0m\r\n")
+        for _ in 0..max_visible {
+            out.push("\x1b[90m│\x1b[0m\x1b[K\x1b[${term_cols}G\x1b[90m│\x1b[0m\r\n")
+        }
     } else {
-        out.push("\x1b[1;36m  ${proxik.utils.pad_right("PORT", 7)}${proxik.utils.pad_right("PROTO", 8)}${proxik.utils.pad_right("CLIENT", 22)}${proxik.utils.pad_right("TARGET", 34)}${proxik.utils.pad_right("DURATION", 10)}${proxik.utils.pad_right("SENT (SPEED)", 22)}RECV (SPEED)\x1b[0m\r\n")
+        out.push("\x1b[90m│\x1b[0m\x1b[1;36m  ${proxik.utils.pad_right("PORT", 7)}${proxik.utils.pad_right("PROTO", 8)}${proxik.utils.pad_right("CLIENT", 22)}${proxik.utils.pad_right("TARGET", target_w)}${proxik.utils.pad_right("DURATION", 10)}${proxik.utils.pad_right("SENT (SPEED)", 22)}RECV (SPEED)\x1b[0m\x1b[K\x1b[${term_cols}G\x1b[90m│\x1b[0m\r\n")
 
-        let max_visible: u64 = 24
         let start_idx: u64 = if selected >= max_visible { selected - max_visible + 1 } else { 0 }
         let end_idx = if start_idx + max_visible < rows.len() { start_idx + max_visible } else { rows.len() }
+        let drawn: u64 = 0
 
         for i in start_idx..end_idx {
             let r = rows[i]
-            let marker = if i == selected { "▶ " } else { "  " }
-            let row_hl = if i == selected { "\x1b[1;48;5;237m" } else { "" }
-            let target_s = if r.target.len() > 32 { r.target[0..32].clone() } else { r.target.clone() }
-            let line = "${row_hl}${marker}${proxik.utils.pad_right("${r.port}", 7)}${proxik.utils.pad_right(r.protocol, 8)}${proxik.utils.pad_right(r.client, 22)}${proxik.utils.pad_right(target_s, 34)}${proxik.utils.pad_right(proxik.utils.format_duration(r.duration_ms), 10)}\x1b[33m${proxik.utils.pad_right(format_traffic(r.tx_bytes, r.tx_speed), 22)}\x1b[32m${format_traffic(r.rx_bytes, r.rx_speed)}\x1b[0m\r\n"
-            out.push(line)
+            let is_sel = i == selected
+            let marker = if is_sel { "▶ " } else { "  " }
+            let row_hl = if is_sel { "\x1b[1;48;5;237m" } else { "" }
+            let target_s = if r.target.len() > target_trunc {
+                "${r.target[0..(target_trunc - 1)]}…"
+            } else {
+                r.target.clone()
+            }
+            let sent_s = proxik.utils.pad_right(format_traffic(r.tx_bytes, r.tx_speed), 22)
+            let recv_s = format_traffic(r.rx_bytes, r.rx_speed)
+            out.push("\x1b[90m│\x1b[0m${row_hl}${marker}${proxik.utils.pad_right("${r.port}", 7)}${proxik.utils.pad_right(r.protocol, 8)}${proxik.utils.pad_right(r.client, 22)}${proxik.utils.pad_right(target_s, target_w)}${proxik.utils.pad_right(proxik.utils.format_duration(r.duration_ms), 10)}\x1b[33m${sent_s}\x1b[32m${recv_s}\x1b[K\x1b[0m\x1b[${term_cols}G\x1b[90m│\x1b[0m\r\n")
+            drawn += 1
+        }
+
+        while drawn < max_visible {
+            out.push("\x1b[90m│\x1b[0m\x1b[K\x1b[${term_cols}G\x1b[90m│\x1b[0m\r\n")
+            drawn += 1
         }
     }
 
-    out.push("\r\n\x1b[36m↑↓/jk\x1b[0m Scroll  \x1b[36mg/G\x1b[0m Top/Bottom  \x1b[36ms\x1b[0m Sort  \x1b[36mr\x1b[0m Reverse  \x1b[36mp/Space\x1b[0m Pause  \x1b[36mq/Esc\x1b[0m Quit")
+    out.push("\x1b[90m╰${horiz}╯\x1b[0m\r\n")
+
+    // 3. Footer pinned at bottom
+    out.push(" \x1b[36m↑↓/jk\x1b[0m Scroll  \x1b[36mPgUp/PgDn\x1b[0m Page  \x1b[36mg/G\x1b[0m Top/Bottom  \x1b[36ms\x1b[0m Sort  \x1b[36mr\x1b[0m Reverse  \x1b[36mp/Space\x1b[0m Pause  \x1b[36mq/Esc\x1b[0m Quit\x1b[K\x1b[J")
     proxik.utils.print(out)
 }
 
 pub fn run() needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
     let sock_path = proxik.config.get_socket_path()
 
-    // Enter alternate screen + raw terminal mode
-    let _ = proxik.utils.cmd_inherit("stty", ["raw", "-echo"])
-    proxik.utils.print("\x1b[?1049h\x1b[?25l")
+    // Save tty state, enter raw mode via /dev/tty & switch to alternate screen
+    let saved_tty = save_tty_state()
+    enter_raw_mode()
+    proxik.utils.print("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H")
+
+    let (term_rows, term_cols) = get_term_size()
+    let last_resize_ns = std.sys.Clock.now()
 
     let connected = false
     let paused = false
@@ -174,7 +260,7 @@ pub fn run() needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.s
     let rows: Vec<ConnRow> = Vec.new()
 
     let sock_buf = std.bytes.Bytes.with_capacity(8192)
-    let key_buf = std.bytes.Bytes.with_capacity(16)
+    let key_buf = std.bytes.Bytes.with_capacity(32)
     let running = true
 
     while running {
@@ -193,11 +279,26 @@ pub fn run() needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.s
             let _ = try std.sys.Poll.register_fd(mut poller, sock_fd.borrow(), std.sys.Token { raw: 2 }, r_int)
             let events: Vec<std.sys.PollEvent> = Vec.new()
 
-            render_screen(connected, paused, uptime_ms, total_tx, total_rx, total_tx_speed, total_rx_speed, sort_mode, sort_desc, selected, rows)
+            render_screen(term_rows, term_cols, connected, paused, uptime_ms, total_tx, total_rx, total_tx_speed, total_rx_speed, sort_mode, sort_desc, selected, rows)
 
             while running && connected {
                 let _ = std.sys.Poll.wait(mut poller, mut events, .Some(150_000_000)) catch { _ => 0 }
                 let redraw = false
+
+                // Periodically check terminal resize (every 1s)
+                let now_check = std.sys.Clock.now()
+                if now_check - last_resize_ns >= 1_000_000_000 {
+                    last_resize_ns = now_check
+                    let (nr, nc) = get_term_size()
+                    if nr != term_rows || nc != term_cols {
+                        term_rows = nr
+                        term_cols = nc
+                        redraw = true
+                    }
+                }
+
+                let page_step: u64 = if term_rows > 7 { term_rows - 7 } else { 5 }
+
                 for i in 0..events.len() {
                     let ev = events[i]
                     if ev.token.raw == 1 {
@@ -211,8 +312,16 @@ pub fn run() needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.s
                                     running = false
                                 } else if k == 27 {
                                     if kn >= 3 && kv[1] == 91 {
-                                        if kv[2] == 65 && selected > 0 { selected -= 1 } // Up
-                                        if kv[2] == 66 && selected + 1 < rows.len() { selected += 1 } // Down
+                                        if kv[2] == 65 && selected > 0 { // Up
+                                            selected -= 1
+                                        } else if kv[2] == 66 && selected + 1 < rows.len() { // Down
+                                            selected += 1
+                                        } else if kn >= 4 && kv[2] == 53 && kv[3] == 126 { // PgUp
+                                            selected = if selected > page_step { selected - page_step } else { 0 }
+                                        } else if kn >= 4 && kv[2] == 54 && kv[3] == 126 && rows.len() > 0 { // PgDn
+                                            let next = selected + page_step
+                                            selected = if next >= rows.len() { rows.len() - 1 } else { next }
+                                        }
                                     } else {
                                         running = false
                                     }
@@ -323,7 +432,7 @@ pub fn run() needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.s
                     }
                 }
                 if redraw && running {
-                    render_screen(connected, paused, uptime_ms, total_tx, total_rx, total_tx_speed, total_rx_speed, sort_mode, sort_desc, selected, rows)
+                    render_screen(term_rows, term_cols, connected, paused, uptime_ms, total_tx, total_rx, total_tx_speed, total_rx_speed, sort_mode, sort_desc, selected, rows)
                 }
             }
 
@@ -334,13 +443,34 @@ pub fn run() needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.s
             connected = false
             has_prev_total = false
             rows.clear()
-            render_screen(connected, paused, uptime_ms, total_tx, total_rx, total_tx_speed, total_rx_speed, sort_mode, sort_desc, selected, rows)
-            std.sys.Clock.sleep(std.time.millis(500))
+            render_screen(term_rows, term_cols, connected, paused, uptime_ms, total_tx, total_rx, total_tx_speed, total_rx_speed, sort_mode, sort_desc, selected, rows)
+            // Poll stdin for 500ms while disconnected so 'q'/'Esc'/Ctrl+C still exits immediately!
+            let poller = std.sys.Poll.open() catch {
+                _ => {
+                    std.sys.Clock.sleep(std.time.millis(500))
+                    continue
+                }
+            }
+            let _ = try std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))
+            let evs: Vec<std.sys.PollEvent> = Vec.new()
+            let _ = std.sys.Poll.wait(mut poller, mut evs, .Some(500_000_000)) catch { _ => 0 }
+            if evs.len() > 0 {
+                key_buf.clear()
+                if (try std.sys.Stdio.read_in(mut key_buf)) is .Ok(kn) {
+                    if kn > 0 {
+                        let k = key_buf.view_of()[0]
+                        if k == 113 || k == 3 || k == 27 {
+                            running = false
+                        }
+                    }
+                }
+            }
+            let _ = try std.sys.Poll.close(mut poller)
             }
         }
     }
 
     // Restore terminal
     proxik.utils.print("\x1b[?25h\x1b[?1049l")
-    let _ = proxik.utils.cmd_inherit("stty", ["sane"])
+    restore_tty_state(saved_tty)
 }
