@@ -2,7 +2,8 @@ use crate::stats::{StatsSnapshot, get_socket_path};
 use crate::utils::format_bytes;
 use anyhow::Result;
 use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyModifiers, MouseEventKind,
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyModifiers, MouseButton,
+    MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -20,9 +21,9 @@ use ratatui::{Frame, Terminal};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SortBy {
@@ -100,10 +101,12 @@ struct App {
     connected: bool,
     paused: bool,
     last_page_size: usize,
+    table_area: Rect,
+    kill_tx: mpsc::UnboundedSender<u64>,
 }
 
 impl App {
-    fn new() -> Self {
+    fn new(kill_tx: mpsc::UnboundedSender<u64>) -> Self {
         Self {
             table_state: TableState::default(),
             sort_by: SortBy::Speed,
@@ -119,6 +122,8 @@ impl App {
             connected: false,
             paused: false,
             last_page_size: 10,
+            table_area: Rect::default(),
+            kill_tx,
         }
     }
 
@@ -264,10 +269,34 @@ impl App {
                     KeyCode::Char('s') => self.sort_by = self.sort_by.next(),
                     KeyCode::Char('r') => self.sort_desc = !self.sort_desc,
                     KeyCode::Char('p') | KeyCode::Char(' ') => self.paused = !self.paused,
+                    KeyCode::Char('x') | KeyCode::Delete => {
+                        if let Some(sel) = self.table_state.selected()
+                            && let Some(row) = self.rows.get(sel)
+                        {
+                            let _ = self.kill_tx.send(row.id);
+                        }
+                    }
                     _ => {}
                 }
             }
             Event::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    let area = self.table_area;
+                    // Inside table block: +1 top border, +1 column header row
+                    let data_start_y = area.y.saturating_add(2);
+                    let data_end_y = area.y.saturating_add(area.height.saturating_sub(1));
+                    if mouse.column > area.x
+                        && mouse.column < area.x.saturating_add(area.width.saturating_sub(1))
+                        && mouse.row >= data_start_y
+                        && mouse.row < data_end_y
+                    {
+                        let clicked =
+                            self.table_state.offset() + (mouse.row - data_start_y) as usize;
+                        if clicked < self.rows.len() {
+                            self.table_state.select(Some(clicked));
+                        }
+                    }
+                }
                 MouseEventKind::ScrollDown => self.move_selection(3),
                 MouseEventKind::ScrollUp => self.move_selection(-3),
                 _ => {}
@@ -369,6 +398,7 @@ impl App {
     }
 
     fn render_table(&mut self, f: &mut Frame, area: Rect) {
+        self.table_area = area;
         self.last_page_size = area.height.saturating_sub(3).max(1) as usize;
 
         if !self.connected {
@@ -483,8 +513,10 @@ fn render_footer(f: &mut Frame, area: Rect) {
     let footer = Paragraph::new(Line::from(vec![
         Span::styled(" ↑↓/jk", Style::default().fg(Color::Cyan)),
         Span::raw(" Scroll  "),
-        Span::styled("PgUp/PgDn", Style::default().fg(Color::Cyan)),
-        Span::raw(" Page  "),
+        Span::styled("Click", Style::default().fg(Color::Cyan)),
+        Span::raw(" Select  "),
+        Span::styled("x/Del", Style::default().fg(Color::Cyan)),
+        Span::raw(" Kill  "),
         Span::styled("g/G", Style::default().fg(Color::Cyan)),
         Span::raw(" Top/Bottom  "),
         Span::styled("s", Style::default().fg(Color::Cyan)),
@@ -508,18 +540,35 @@ pub async fn run() -> Result<()> {
         snapshot: StatsSnapshot::default(),
         received_at: Instant::now(),
     });
+    let (kill_tx, mut kill_rx) = mpsc::unbounded_channel::<u64>();
 
     let reader_handle = tokio::spawn(async move {
         loop {
             if let Ok(stream) = UnixStream::connect(&sock_path).await {
-                let mut lines = BufReader::new(stream).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    if let Ok(snapshot) = serde_json::from_str::<StatsSnapshot>(&line) {
-                        let _ = tx.send(FeedState {
-                            connected: true,
-                            snapshot,
-                            received_at: Instant::now(),
-                        });
+                let (reader, mut writer) = stream.into_split();
+                let mut lines = BufReader::new(reader).lines();
+                loop {
+                    tokio::select! {
+                        line_res = lines.next_line() => {
+                            match line_res {
+                                Ok(Some(line)) => {
+                                    if let Ok(snapshot) = serde_json::from_str::<StatsSnapshot>(&line) {
+                                        let _ = tx.send(FeedState {
+                                            connected: true,
+                                            snapshot,
+                                            received_at: Instant::now(),
+                                        });
+                                    }
+                                }
+                                _ => break,
+                            }
+                        }
+                        Some(kill_id) = kill_rx.recv() => {
+                            let cmd = format!("KILL {kill_id}\n");
+                            if writer.write_all(cmd.as_bytes()).await.is_err() {
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -540,7 +589,7 @@ pub async fn run() -> Result<()> {
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
     terminal.clear()?;
 
-    let mut app = App::new();
+    let mut app = App::new(kill_tx);
 
     loop {
         if !app.paused && rx.has_changed().unwrap_or(false) {

@@ -8,8 +8,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::net::UnixListener;
+use tokio::sync::Notify;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectionSnapshot {
@@ -40,6 +41,7 @@ struct ActiveConnection {
     started_at: Instant,
     tx_bytes: Arc<AtomicU64>,
     rx_bytes: Arc<AtomicU64>,
+    cancel: Arc<Notify>,
 }
 
 pub struct ConnectionTracker {
@@ -71,6 +73,7 @@ impl ConnectionTracker {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let tx_bytes = Arc::new(AtomicU64::new(0));
         let rx_bytes = Arc::new(AtomicU64::new(0));
+        let cancel = Arc::new(Notify::new());
 
         let conn = ActiveConnection {
             id,
@@ -81,6 +84,7 @@ impl ConnectionTracker {
             started_at: Instant::now(),
             tx_bytes: tx_bytes.clone(),
             rx_bytes: rx_bytes.clone(),
+            cancel: cancel.clone(),
         };
 
         if let Ok(mut map) = self.connections.write() {
@@ -92,7 +96,18 @@ impl ConnectionTracker {
             tracker: Arc::clone(self),
             tx_bytes,
             rx_bytes,
+            cancel,
         }
+    }
+
+    pub fn kill(&self, id: u64) -> bool {
+        if let Ok(map) = self.connections.read()
+            && let Some(conn) = map.get(&id)
+        {
+            conn.cancel.notify_one();
+            return true;
+        }
+        false
     }
 
     pub fn snapshot(&self) -> StatsSnapshot {
@@ -126,9 +141,13 @@ pub struct ConnectionGuard {
     tracker: Arc<ConnectionTracker>,
     tx_bytes: Arc<AtomicU64>,
     rx_bytes: Arc<AtomicU64>,
+    cancel: Arc<Notify>,
 }
 
 impl ConnectionGuard {
+    pub async fn cancelled(&self) {
+        self.cancel.notified().await;
+    }
     pub fn wrap_stream<S>(&self, inner: S) -> CountingStream<S> {
         CountingStream {
             inner,
@@ -238,21 +257,43 @@ pub async fn run_ipc_server(tracker: Arc<ConnectionTracker>) -> Result<()> {
         .with_context(|| format!("Failed to bind IPC socket at {:?}", sock_path))?;
 
     loop {
-        let (mut stream, _) = listener.accept().await?;
+        let (stream, _) = listener.accept().await?;
         let tracker = Arc::clone(&tracker);
         tokio::spawn(async move {
+            let (reader, mut writer) = stream.into_split();
+            let push_now = Arc::new(Notify::new());
+
+            let cmd_tracker = Arc::clone(&tracker);
+            let cmd_push = Arc::clone(&push_now);
+            let cmd_task = tokio::spawn(async move {
+                let mut lines = BufReader::new(reader).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if let Some(id_str) = line.trim().strip_prefix("KILL ")
+                        && let Ok(id) = id_str.trim().parse::<u64>()
+                        && cmd_tracker.kill(id)
+                    {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        cmd_push.notify_one();
+                    }
+                }
+            });
+
             let mut ticker = tokio::time::interval(Duration::from_secs(2));
             loop {
-                ticker.tick().await;
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    _ = push_now.notified() => {}
+                }
                 let snapshot = tracker.snapshot();
                 let Ok(mut line) = serde_json::to_string(&snapshot) else {
                     break;
                 };
                 line.push('\n');
-                if stream.write_all(line.as_bytes()).await.is_err() {
+                if writer.write_all(line.as_bytes()).await.is_err() {
                     break;
                 }
             }
+            cmd_task.abort();
         });
     }
 }

@@ -101,8 +101,10 @@ async fn proxy(
         let (mut sender, conn) =
             hyper::client::conn::http1::handshake(TokioIo::new(counted_stream)).await?;
         tokio::spawn(async move {
-            let _guard = guard;
-            let _ = conn.await;
+            tokio::select! {
+                _ = conn => {}
+                _ = guard.cancelled() => {}
+            }
         });
 
         let resp = sender.send_request(req).await?;
@@ -138,8 +140,16 @@ async fn tunnel(
     );
     let guard = tracker.register(proxy_port, "HTTP", client_addr.to_string(), addr.clone());
     let mut counted_server = guard.wrap_stream(server);
+    let mut upgraded = TokioIo::new(upgraded);
     let start = std::time::Instant::now();
-    crate::inbound::copy_graceful(&mut TokioIo::new(upgraded), &mut counted_server).await?;
+    tokio::select! {
+        res = crate::inbound::copy_graceful(&mut upgraded, &mut counted_server) => {
+            res?;
+        }
+        _ = guard.cancelled() => {
+            tracing::info!("[HTTP:{}] {} → {} killed via proxik top", proxy_port, client_addr, addr);
+        }
+    }
     tracing::info!(
         "[HTTP:{}] {} → {} | Sent: {}, Received: {} | Duration: {}",
         proxy_port,

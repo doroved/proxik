@@ -153,7 +153,14 @@ async fn handle_request(
             let mut counted_target = guard.wrap_stream(target);
 
             let start = Instant::now();
-            crate::inbound::copy_graceful(stream, &mut counted_target).await?;
+            tokio::select! {
+                res = crate::inbound::copy_graceful(stream, &mut counted_target) => {
+                    res?;
+                }
+                _ = guard.cancelled() => {
+                    tracing::info!("[SOCKS5:{}] {} → {} killed via proxik top", port, peer_addr, target_display);
+                }
+            }
 
             tracing::info!(
                 "[SOCKS5:{}] {} → {} | Sent: {}, Received: {} | Duration: {}",
@@ -204,6 +211,9 @@ async fn handle_request(
                     res?;
                 }
                 _ = tcp_closed => {}
+                _ = guard.cancelled() => {
+                    tracing::info!("[UDP:{}] Association for {} killed via proxik top", port, peer_addr);
+                }
             }
 
             tracing::info!(
