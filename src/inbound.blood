@@ -5,6 +5,7 @@ pub const USERPASS_VERSION: u8 = 1
 
 const TOKEN_WAKER: u64 = 0
 const TOKEN_IPC_LISTENER: u64 = 1
+const TOKEN_IPC_CLIENT: u64 = 2
 const TOKEN_LISTENER_BASE: u64 = 10
 const TOKEN_TUNNEL_BASE: u64 = 1000
 const CHUNK_SIZE: u64 = 16384
@@ -845,6 +846,7 @@ pub fn run_server(cfg: proxik.config.Config) needs { std.tasks.Tasks, std.sys.Ne
     let ipc_clients: Vec<std.os.Fd> = Vec.new_linear()
     let events: Vec<std.sys.PollEvent> = Vec.new()
     let scratch = std.bytes.Bytes.with_capacity(CHUNK_SIZE)
+    let ipc_cmd_buf = std.bytes.Bytes.with_capacity(1024)
 
     scope {
         let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
@@ -912,6 +914,7 @@ pub fn run_server(cfg: proxik.config.Config) needs { std.tasks.Tasks, std.sys.Ne
             }
 
             // 2. Dispatch epoll/kqueue readiness events
+            let force_ipc_push = false
             for i in 0..events.len() {
                 let ev = events[i]
                 let tok = ev.token.raw
@@ -923,6 +926,7 @@ pub fn run_server(cfg: proxik.config.Config) needs { std.tasks.Tasks, std.sys.Ne
                             match (try std.sys.Unix.accept(ufd)) {
                                 .Ok(cfd) => {
                                     let _ = try std.sys.Net.set_nonblocking(cfd, true)
+                                    let _ = try std.sys.Poll.register_fd(mut poller, cfd.borrow(), std.sys.Token { raw: TOKEN_IPC_CLIENT }, std.sys.Interest.of(.Readable))
                                     // Send immediate snapshot on connect
                                     let snap = build_snapshot(started_ns, total_tx, total_rx, tunnels, udp_tracker)
                                     let line = "${std.json.encode(snap)}\n"
@@ -931,6 +935,33 @@ pub fn run_server(cfg: proxik.config.Config) needs { std.tasks.Tasks, std.sys.Ne
                                     ipc_clients.push_linear(move cfd)
                                 }
                                 .Err(_) => break
+                            }
+                        }
+                    }
+                } else if tok == TOKEN_IPC_CLIENT {
+                    for ci in 0..ipc_clients.len() {
+                        ipc_cmd_buf.clear()
+                        let r = try std.sys.Net.recv_upto(ipc_clients[ci], mut ipc_cmd_buf, 1024)
+                        if r is .Ok(n) {
+                            if n > 0 {
+                                let txt = std.text.from_utf8_slice(ipc_cmd_buf.view_of()) catch { _ => "" }
+                                let lines = txt.lines()
+                                for li in 0..lines.len() {
+                                    let l = lines[li].trim()
+                                    if l.starts_with("KILL ") {
+                                        let id_str = l[5..l.len()].trim()
+                                        let parsed: Option<u64> = try std.num.parse_u64(id_str)
+                                        if parsed is .Some(kill_id) {
+                                            for ti in 0..tunnels.len() {
+                                                if !tunnels[ti].closed && tunnels[ti].id == kill_id {
+                                                    tunnels[ti].closed = true
+                                                    force_ipc_push = true
+                                                    break
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1060,9 +1091,9 @@ pub fn run_server(cfg: proxik.config.Config) needs { std.tasks.Tasks, std.sys.Ne
                 tunnels = move kept
             }
 
-            // 4. Push IPC stats snapshot every 2 seconds to all connected `proxik top` clients
+            // 4. Push IPC stats snapshot every 2 seconds (or immediately after KILL) to all connected `proxik top` clients
             let now_ns = std.sys.Clock.now()
-            if ipc_clients.len() > 0 && now_ns - last_ipc_ns >= 2_000_000_000 {
+            if ipc_clients.len() > 0 && (force_ipc_push || now_ns - last_ipc_ns >= 2_000_000_000) {
                 last_ipc_ns = now_ns
                 let snap = build_snapshot(started_ns, total_tx, total_rx, tunnels, udp_tracker)
                 let line = "${std.json.encode(snap)}\n"
@@ -1072,6 +1103,7 @@ pub fn run_server(cfg: proxik.config.Config) needs { std.tasks.Tasks, std.sys.Ne
                     if (try std.sys.Net.send(cfd, raw.view_of())) is .Ok(_) {
                         alive_ipc.push_linear(move cfd)
                     } else {
+                        let _ = try std.sys.Poll.deregister_fd(mut poller, cfd.borrow())
                         std.sys.Net.close_quiet(move cfd)
                     }
                 }

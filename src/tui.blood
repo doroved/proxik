@@ -227,17 +227,17 @@ priv fn render_screen(
     out.push("\x1b[90m╰${horiz}╯\x1b[0m\r\n")
 
     // 3. Footer pinned at bottom
-    out.push(" \x1b[36m↑↓/jk\x1b[0m Scroll  \x1b[36mPgUp/PgDn\x1b[0m Page  \x1b[36mg/G\x1b[0m Top/Bottom  \x1b[36ms\x1b[0m Sort  \x1b[36mr\x1b[0m Reverse  \x1b[36mp/Space\x1b[0m Pause  \x1b[36mq/Esc\x1b[0m Quit\x1b[K\x1b[J")
+    out.push(" \x1b[36m↑↓/jk\x1b[0m Scroll  \x1b[36mClick\x1b[0m Select  \x1b[36mx/Del\x1b[0m Kill  \x1b[36mg/G\x1b[0m Top/Bottom  \x1b[36ms\x1b[0m Sort  \x1b[36mr\x1b[0m Reverse  \x1b[36mp/Space\x1b[0m Pause  \x1b[36mq/Esc\x1b[0m Quit\x1b[K\x1b[J")
     proxik.utils.print(out)
 }
 
 pub fn run() needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
     let sock_path = proxik.config.get_socket_path()
 
-    // Save tty state, enter raw mode via /dev/tty & switch to alternate screen
+    // Save tty state, enter raw mode via /dev/tty & switch to alternate screen + SGR mouse
     let saved_tty = save_tty_state()
     enter_raw_mode()
-    proxik.utils.print("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H")
+    proxik.utils.print("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[2J\x1b[H")
 
     let (term_rows, term_cols) = get_term_size()
     let last_resize_ns = std.sys.Clock.now()
@@ -319,8 +319,49 @@ pub fn run() needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.s
                                             running = false
                                             idx += 1
                                         } else if k == 27 {
-                                            if idx + 2 < kn && (kv[idx + 1] == 91 || kv[idx + 1] == 79) {
-                                                // CSI (\x1b[...) or SS3 (\x1bO...) sequence (arrows, trackpad scroll, PgUp/PgDn, mouse)
+                                            if idx + 2 < kn && kv[idx + 1] == 91 && kv[idx + 2] == 60 {
+                                                // SGR mouse event: \x1b[<btn;col;rowM (press) or m (release)
+                                                let j = idx + 3
+                                                while j < kn && kv[j] != 77 && kv[j] != 109 {
+                                                    j += 1
+                                                }
+                                                if j < kn {
+                                                    let is_press = kv[j] == 77
+                                                    if is_press {
+                                                        let body = std.text.from_utf8_slice(kv[(idx + 3)..j]) catch { _ => "" }
+                                                        let parts = body.split(";")
+                                                        if parts.len() == 3 {
+                                                            let btn_opt: Option<u64> = try std.num.parse_u64(parts[0])
+                                                            let row_opt: Option<u64> = try std.num.parse_u64(parts[2])
+                                                            if btn_opt is .Some(btn) {
+                                                                if row_opt is .Some(mrow) {
+                                                                    if btn == 0 {
+                                                                        // Left click: data rows start at 1-indexed terminal row 6
+                                                                        let max_vis: u64 = if term_rows > 7 { term_rows - 7 } else { 3 }
+                                                                        let start_i: u64 = if selected >= max_vis { selected - max_vis + 1 } else { 0 }
+                                                                        if mrow >= 6 && mrow < 6 + max_vis {
+                                                                            let clicked = start_i + (mrow - 6)
+                                                                            if clicked < rows.len() {
+                                                                                selected = clicked
+                                                                            }
+                                                                        }
+                                                                    } else if btn == 64 {
+                                                                        // Wheel up
+                                                                        if selected > 0 { selected -= 1 }
+                                                                    } else if btn == 65 {
+                                                                        // Wheel down
+                                                                        if selected + 1 < rows.len() { selected += 1 }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    idx = j + 1
+                                                } else {
+                                                    idx = kn
+                                                }
+                                            } else if idx + 2 < kn && (kv[idx + 1] == 91 || kv[idx + 1] == 79) {
+                                                // CSI (\x1b[...) or SS3 (\x1bO...) sequence (arrows, trackpad scroll, PgUp/PgDn, Del)
                                                 let c = kv[idx + 2]
                                                 if c == 65 { // Up (\x1b[A or \x1bOA)
                                                     if selected > 0 { selected -= 1 }
@@ -328,6 +369,12 @@ pub fn run() needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.s
                                                 } else if c == 66 { // Down (\x1b[B or \x1bOB)
                                                     if selected + 1 < rows.len() { selected += 1 }
                                                     idx += 3
+                                                } else if kv[idx + 1] == 91 && idx + 3 < kn && c == 51 && kv[idx + 3] == 126 { // Delete (\x1b[3~)
+                                                    if selected < rows.len() {
+                                                        let cmd = std.bytes.of_str("KILL ${rows[selected].id}\n")
+                                                        let _ = try std.sys.Net.send(sock_fd, cmd.view_of())
+                                                    }
+                                                    idx += 4
                                                 } else if kv[idx + 1] == 91 && idx + 3 < kn && c == 53 && kv[idx + 3] == 126 { // PgUp (\x1b[5~)
                                                     selected = if selected > page_step { selected - page_step } else { 0 }
                                                     idx += 4
@@ -338,7 +385,7 @@ pub fn run() needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.s
                                                     }
                                                     idx += 4
                                                 } else {
-                                                    // Skip unknown CSI/SS3 escape sequence (e.g. mouse, focus, F-keys) without quitting
+                                                    // Skip unknown CSI/SS3 escape sequence without quitting
                                                     idx += 2
                                                     while idx < kn && !(kv[idx] >= 64 && kv[idx] <= 126) {
                                                         idx += 1
@@ -349,6 +396,12 @@ pub fn run() needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.s
                                                 // Ignore unknown escape sequence
                                                 idx += 1
                                             }
+                                        } else if k == 120 { // 'x' -> Kill selected connection
+                                            if selected < rows.len() {
+                                                let cmd = std.bytes.of_str("KILL ${rows[selected].id}\n")
+                                                let _ = try std.sys.Net.send(sock_fd, cmd.view_of())
+                                            }
+                                            idx += 1
                                         } else if k == 106 { // 'j'
                                             if selected + 1 < rows.len() { selected += 1 }
                                             idx += 1
@@ -506,6 +559,6 @@ pub fn run() needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.s
     }
 
     // Restore terminal
-    proxik.utils.print("\x1b[?25h\x1b[?1049l")
+    proxik.utils.print("\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l")
     restore_tty_state(saved_tty)
 }
