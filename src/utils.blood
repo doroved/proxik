@@ -230,3 +230,21 @@ pub fn println(s: str) needs { std.sys.Stdio } {
 pub fn print(s: str) needs { std.sys.Stdio } {
     let _ = try std.sys.Stdio.write_out(s)
 }
+
+pub fn peer_addr_str(fd: std.os.Fd) -> str needs { std.os.Libc } {
+    let sa = std.os.sockaddr_in(0, 0)
+    let sl = std.os.SockLen { len: 128 }
+    if (try std.os.Libc.getpeername(fd.borrow().raw_fd(), mut sa, mut sl)) is .Ok(rc) {
+        if rc == 0 {
+            let a = sa.addr
+            let b0 = (a & 0xff).to_u8()
+            let b1 = ((a >> 8) & 0xff).to_u8()
+            let b2 = ((a >> 16) & 0xff).to_u8()
+            let b3 = ((a >> 24) & 0xff).to_u8()
+            let p = sa.port
+            let port = ((p & 0xff) << 8) | (p >> 8)
+            return "${b0}.${b1}.${b2}.${b3}:${port}"
+        }
+    }
+    "client"
+}

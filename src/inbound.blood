@@ -104,7 +104,7 @@ priv fn handshake_socks5(
     ready_ch: std.sync.Channel<ReadyTunnel>,
     waker: std.sys.Waker,
     udp_tracker: view std.sync.Shared<std.sync.Mutex<proxik.stats.TrackerState>>,
-) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.os.Libc } {
     let pos: u64 = 0
     if !recv_exact(fd, mut buf, mut pos, 2) {
         std.sys.Net.close_quiet(move fd)
@@ -293,7 +293,7 @@ priv fn handle_socks5_udp(
     tcp_fd: std.os.Fd,
     port: u16,
     tracker: view std.sync.Shared<std.sync.Mutex<proxik.stats.TrackerState>>,
-) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.os.Libc } {
     let .Ok(inbound_fd) = (try std.sys.Net.socket(.V4, .Datagram)) else {
         let _ = send_socks_reply(tcp_fd, 1, std.sys.Ipv4Addr.UNSPECIFIED, 0)
         return
@@ -323,7 +323,7 @@ priv fn handle_socks5_udp(
     let _ = try std.sys.Net.set_nonblocking(inbound_fd, true)
     let _ = try std.sys.Net.set_nonblocking(outbound_fd, true)
 
-    let conn_id = proxik.stats.register_conn(tracker, port, "UDP", "client", "UDP-ASSOC")
+    let conn_id = proxik.stats.register_conn(tracker, port, "UDP", proxik.utils.peer_addr_str(tcp_fd), "UDP-ASSOC")
     let poller = std.sys.Poll.open() catch {
         _ => {
             let _ = proxik.stats.remove_conn(tracker, conn_id)
@@ -633,7 +633,7 @@ priv fn handshake_worker(
     ready_ch: std.sync.Channel<ReadyTunnel>,
     move waker: std.sys.Waker,
     move udp_tracker: std.sync.Shared<std.sync.Mutex<proxik.stats.TrackerState>>,
-) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.os.Libc } {
     loop {
         let acc = accept_ch.recv() catch { _ => break }
         let AcceptedConn { fd, port, username, password } = move acc
@@ -767,7 +767,7 @@ priv fn flush_t2c(mut t: ActiveTunnel, mut total_rx: u64) needs { std.sys.Net } 
 /// Runs the unified single-thread epoll/kqueue data-plane event loop for all proxy ports,
 /// all active TCP tunnels, and the Unix-socket IPC stats server, paired with a small
 /// 4-worker pool for blocking DNS + initial handshake.
-pub fn run_server(cfg: proxik.config.Config) needs { std.tasks.Tasks, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+pub fn run_server(cfg: proxik.config.Config) needs { std.tasks.Tasks, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
     std.sys.Process.ignore_sigpipe()
 
     let poller = std.sys.Poll.open() catch {
@@ -879,11 +879,12 @@ pub fn run_server(cfg: proxik.config.Config) needs { std.tasks.Tasks, std.sys.Ne
                         let _ = try std.sys.Poll.register_fd(mut poller, client_fd.borrow(), c_tok, std.sys.Interest.of(.Readable))
                         let _ = try std.sys.Poll.register_fd(mut poller, target_fd.borrow(), t_tok, std.sys.Interest.of(.Readable))
 
+                        let peer = proxik.utils.peer_addr_str(client_fd)
                         let tun = ActiveTunnel {
                             id: cid,
                             port: port,
                             protocol: move protocol,
-                            client: "client",
+                            client: move peer,
                             target: move target,
                             started_ns: std.sys.Clock.now(),
                             client_fd: move client_fd,

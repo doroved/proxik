@@ -222,7 +222,7 @@ pub fn list(cfg: proxik.config.Config) needs { std.sys.Net, std.sys.Process, std
     }
 }
 
-pub fn serve(cfg: proxik.config.Config) needs { std.tasks.Tasks, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+pub fn serve(cfg: proxik.config.Config) needs { std.tasks.Tasks, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
     if !proxik.config.has_enabled_proxies(cfg) {
         proxik.utils.println("No enabled proxies configured in ~/.proxik/config.toml")
         return
